@@ -25,6 +25,55 @@
 
 #include <stdarg.h>
 
+// Windows can temporarily return EACCES while another process, antivirus
+// scanner, synchronizer, or indexer holds an exclusive handle to the outfile.
+// Successful opens take the original single-call fast path. Only a failed
+// open enters this bounded retry path.
+
+#define OUTFILE_RETRY_COUNT          20
+#define OUTFILE_RETRY_DELAY_USEC 250000
+#define OUTFILE_RETRY_COOLDOWN_SEC    30
+
+static bool outfile_error_retryable (const int error)
+{
+  if (error == EACCES) return true;
+  if (error == EAGAIN) return true;
+  if (error == EBUSY)  return true;
+  if (error == EINTR)  return true;
+  if (error == ENOLCK) return true;
+  if (error == EPERM)  return true;
+
+  return false;
+}
+
+static bool outfile_path_writable (const char *filename)
+{
+  if (hc_path_exist (filename) == true)
+  {
+    return hc_path_write (filename);
+  }
+
+  return hc_path_create (filename);
+}
+
+static bool outfile_open_and_lock (outfile_ctx_t *outfile_ctx, HCFILE *fp)
+{
+  if (hc_fopen (fp, outfile_ctx->filename, "ab") == false) return false;
+
+  if (hc_lockfile (fp) == -1)
+  {
+    const int lock_error = errno;
+
+    hc_fclose (fp);
+
+    errno = lock_error;
+
+    return false;
+  }
+
+  return true;
+}
+
 u32 outfile_format_parse (const char *format_string)
 {
   if (format_string == NULL) return 0;
@@ -177,6 +226,7 @@ u32 build_plain_max (const hashcat_ctx_t *hashcat_ctx)
 
 int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, plain_t *plain, u32 *plain_buf, int *out_len)
 {
+  const combinator_ctx_t      *combinator_ctx     = hashcat_ctx->combinator_ctx;
   const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
   const hashes_t             *hashes             = hashcat_ctx->hashes;
   const mask_ctx_t           *mask_ctx           = hashcat_ctx->mask_ctx;
@@ -211,7 +261,7 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
   }
   else
   {
-    if ((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) || (user_options_extra->attack_kern == ATTACK_KERN_PCFG))
+    if ((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) || (user_options_extra->attack_kern == ATTACK_KERN_PCFG) || (user_options_extra->whole_candidate_rules == true))
     {
       pw_t pw;
 
@@ -270,7 +320,14 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
             plain_len = apply_rules (straight_ctx->kernel_rules_buf[off].cmds, plain_buf, plain_len);
           }
         }
-        else if ((user_options->rp_files_cnt == 0) && (user_options->rp_gen == 0))
+        // Mode 13 can synthesize its ordered GPU suffix as kernel rules even when the user did not
+        // supply an ordinary -r/--rules-file. In that case pw is only the host-side prefix (and can
+        // be empty when the complete pipeline fits in the amplifier), so reconstruct the recovered
+        // plaintext by applying the synthesized rule instead of copying the prefix unchanged.
+
+        else if ((user_options->rp_files_cnt == 0)
+         && (user_options->rp_gen == 0)
+         && ((user_options->attack_mode != ATTACK_MODE_MULTI_HYBRID) || (mask_ctx->attack13_gpu_amplified == false)))
         {
           for (int i = 0; i < 14; i++)
           {
@@ -347,6 +404,37 @@ int build_plain (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, pl
           plain_len = apply_rules (straight_ctx->kernel_rules_buf[off].cmds, plain_buf, pw.pw_len);
         }
       }
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_COMBI)
+    {
+      pw_t pw;
+
+      const int rc = gidd_to_pw_t (hashcat_ctx, device_param, gidvid, &pw);
+
+      if (rc == -1) return -1;
+
+      for (int i = 0; i < 64; i++)
+      {
+        plain_buf[i] = pw.i[i];
+      }
+
+      plain_len = (int) pw.pw_len;
+
+      const char *comb_buf = (const char *) device_param->combs_buf[il_pos].i;
+      const u32   comb_len =                device_param->combs_buf[il_pos].pw_len;
+
+      if (combinator_ctx->combs_mode == COMBINATOR_MODE_BASE_LEFT)
+      {
+        memcpy (plain_ptr + plain_len, comb_buf, (size_t) comb_len);
+      }
+      else
+      {
+        memmove (plain_ptr + comb_len, plain_ptr, (size_t) plain_len);
+
+        memcpy (plain_ptr, comb_buf, comb_len);
+      }
+
+      plain_len += (int) comb_len;
     }
     else if (user_options_extra->attack_kern == ATTACK_KERN_BF)
     {
@@ -718,6 +806,7 @@ int outfile_init (hashcat_ctx_t *hashcat_ctx)
   // without -o the results go to stdout and there is no path to look at
 
   if (outfile_ctx->filename != NULL) outfile_ctx->is_fifo = hc_path_is_fifo (outfile_ctx->filename);
+  outfile_ctx->retry_after = 0;
 
   hc_thread_mutex_init (outfile_ctx->mux_outfile);
 
@@ -738,6 +827,119 @@ void outfile_destroy (hashcat_ctx_t *hashcat_ctx)
   }
 
   memset (outfile_ctx, 0, sizeof (outfile_ctx_t));
+}
+
+int outfile_test_write (hashcat_ctx_t *hashcat_ctx)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+
+  if (outfile_ctx->filename == NULL) return 0;
+
+  if (outfile_path_writable (outfile_ctx->filename) == true) return 0;
+
+  int last_error = errno;
+
+  if (outfile_error_retryable (last_error) == true)
+  {
+    event_log_warning (hashcat_ctx, "%s: %s; retrying outfile access for up to %d seconds.", outfile_ctx->filename, strerror (last_error), (OUTFILE_RETRY_COUNT * OUTFILE_RETRY_DELAY_USEC) / 1000000);
+
+    for (int retry = 1; retry <= OUTFILE_RETRY_COUNT; retry++)
+    {
+      usleep (OUTFILE_RETRY_DELAY_USEC);
+
+      if (outfile_path_writable (outfile_ctx->filename) == true)
+      {
+        event_log_info (hashcat_ctx, "Outfile access recovered after %d retry(s): %s", retry, outfile_ctx->filename);
+
+        return 0;
+      }
+
+      last_error = errno;
+
+      if (outfile_error_retryable (last_error) == false) break;
+    }
+  }
+
+  errno = last_error;
+
+  event_log_error (hashcat_ctx, "%s: %s", outfile_ctx->filename, strerror (last_error));
+
+  return -1;
+}
+
+int outfile_open_file (hashcat_ctx_t *hashcat_ctx, HCFILE *fp)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+
+  if (outfile_ctx->filename == NULL) return 0;
+
+  // Keep the successful path identical to upstream: one open and one lock,
+  // with no sleep, timer read, or retry bookkeeping in the cracking path.
+
+  if (outfile_open_and_lock (outfile_ctx, fp) == true)
+  {
+    if (outfile_ctx->retry_after != 0)
+    {
+      event_log_info (hashcat_ctx, "Outfile is available again; resumed writing: %s", outfile_ctx->filename);
+    }
+
+    outfile_ctx->retry_after = 0;
+
+    return 0;
+  }
+
+  int last_error = errno;
+
+  const time_t now = time (NULL);
+
+  const bool retryable = outfile_error_retryable (last_error);
+  const bool retry_window = (retryable == true)
+                         && ((outfile_ctx->retry_after == 0) || (now >= outfile_ctx->retry_after));
+
+  if (retry_window == true)
+  {
+    event_log_warning (hashcat_ctx, "%s: %s; retrying outfile open for up to %d seconds.", outfile_ctx->filename, strerror (last_error), (OUTFILE_RETRY_COUNT * OUTFILE_RETRY_DELAY_USEC) / 1000000);
+
+    for (int retry = 1; retry <= OUTFILE_RETRY_COUNT; retry++)
+    {
+      usleep (OUTFILE_RETRY_DELAY_USEC);
+
+      if (outfile_open_and_lock (outfile_ctx, fp) == true)
+      {
+        outfile_ctx->retry_after = 0;
+
+        event_log_info (hashcat_ctx, "Outfile open recovered after %d retry(s); resumed writing: %s", retry, outfile_ctx->filename);
+
+        return 0;
+      }
+
+      last_error = errno;
+
+      if (outfile_error_retryable (last_error) == false) break;
+    }
+  }
+
+  if (outfile_error_retryable (last_error) == true)
+  {
+    // Log once per retry window. During the cooldown every later output batch
+    // still gets one immediate open attempt, but repeated failures neither
+    // sleep nor flood the terminal.
+
+    if (retry_window == true)
+    {
+      outfile_ctx->retry_after = time (NULL) + OUTFILE_RETRY_COOLDOWN_SEC;
+
+      event_log_error (hashcat_ctx, "%s: %s after %d seconds; continuing without repeated delays and retrying immediately for each later output batch.", outfile_ctx->filename, strerror (last_error), (OUTFILE_RETRY_COUNT * OUTFILE_RETRY_DELAY_USEC) / 1000000);
+    }
+  }
+  else
+  {
+    event_log_error (hashcat_ctx, "%s: %s", outfile_ctx->filename, strerror (last_error));
+  }
+
+  errno = last_error;
+
+  return -1;
 }
 
 // The file is opened and closed around every cracked hash so that a user can move the outfile while
@@ -785,21 +987,7 @@ int outfile_write_open (hashcat_ctx_t *hashcat_ctx)
 
   if (outfile_ctx->is_fifo == false || outfile_ctx->fp.pfp == NULL)
   {
-    if (hc_fopen (&outfile_ctx->fp, outfile_ctx->filename, "ab") == false)
-    {
-      event_log_error (hashcat_ctx, "%s: %s", outfile_ctx->filename, hc_fopen_strerror ());
-
-      return -1;
-    }
-
-    if (hc_lockfile (&outfile_ctx->fp) == -1)
-    {
-      hc_fclose (&outfile_ctx->fp);
-
-      event_log_error (hashcat_ctx, "%s: %s", outfile_ctx->filename, strerror (errno));
-
-      return -1;
-    }
+    return outfile_open_file (hashcat_ctx, &outfile_ctx->fp);
   }
 
   return 0;
@@ -902,6 +1090,19 @@ int outfile_write (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const int ou
 
     json_object_begin (&js);
 
+    if (user_options->multi_hash_modes_chgd == true)
+    {
+      char mode_buf[16];
+
+      const int output_mode = (user_options->multi_hash_mode_output >= 0)
+                            ? user_options->multi_hash_mode_output
+                            : user_options->hash_mode;
+
+      hash_mode_to_string (output_mode, mode_buf, sizeof (mode_buf));
+
+      json_kv_string (&js, "hash_mode", mode_buf);
+    }
+
     if ((user_len > 0) && (username != NULL))
     {
       json_kv_hex (&js, "username_hex", username, (size_t) user_len);
@@ -932,6 +1133,19 @@ int outfile_write (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const int ou
     if ((hashconfig->opts_type & OPTS_TYPE_PT_ALWAYS_HEXIFY) && (outfile_format & OUTFILE_FMT_PLAIN))
     {
       outfile_format = (outfile_format & ~OUTFILE_FMT_PLAIN) | OUTFILE_FMT_HEXPLAIN;
+    }
+
+    if (user_options->multi_hash_modes_chgd == true)
+    {
+      char mode_buf[16];
+
+      const int output_mode = (user_options->multi_hash_mode_output >= 0)
+                            ? user_options->multi_hash_mode_output
+                            : user_options->hash_mode;
+
+      hash_mode_to_string (output_mode, mode_buf, sizeof (mode_buf));
+
+      tmp_len += snprintf (tmp_buf + tmp_len, HCBUFSIZ_LARGE - tmp_len, "%s%c", mode_buf, hashconfig->separator);
     }
 
     if (user_len > 0)

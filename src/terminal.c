@@ -19,8 +19,17 @@
 #include "module_options.h"
 #include "hashcat.h"
 #include "timer.h"
-#include "monitor.h"
+#include "outfile_check.h"
+#include "backend.h"
 #include "terminal.h"
+#include "candidate_policy.h"
+
+#if defined (_WIN)
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
+#include "monitor.h"
 #include "user_options.h"
 #include "json.h"
 
@@ -86,28 +95,37 @@ static int status_sample_devices (const hashcat_status_t *hashcat_status, int *s
 
 #define RESTORE_SUB_DEVICES_MAX 3
 
-static const char *const PROMPT_ACTIVE    = "[s]tatus [p]ause [r]ewind [a]dvance [b]ypass [c]heckpoint [f]inish [q]uit => ";
-static const char *const PROMPT_PAUSED    = "[s]tatus [r]esume [b]ypass [c]heckpoint [f]inish [q]uit => ";
+static const char *const PROMPT_ACTIVE    = "[s]tatus [p]ause [r]ewind [a]dvance [b]ypass [g]oto [c]heckpoint [f]inish [q]uit => ";
+static const char *const PROMPT_PAUSED    = "[s]tatus [r]esume [b]ypass [g]oto [c]heckpoint [f]inish [q]uit => ";
 
 // The runtime keys are only offered when there is a deadline to move, so a run without --runtime
 // keeps the line it always had.
 
-static const char *const PROMPT_ACTIVE_RT = "[s]tatus [p]ause [r]ewind [a]dvance [b]ypass [c]heckpoint [f]inish [e]xtend [q]uit => ";
-static const char *const PROMPT_PAUSED_RT = "[s]tatus [r]esume [b]ypass [c]heckpoint [f]inish [e]xtend [q]uit => ";
+static const char *const PROMPT_ACTIVE_RT = "[s]tatus [p]ause [r]ewind [a]dvance [b]ypass [g]oto [c]heckpoint [f]inish [e]xtend [E]adjust [l]ower 1% [q]uit => ";
+static const char *const PROMPT_PAUSED_RT = "[s]tatus [r]esume [b]ypass [g]oto [c]heckpoint [f]inish [e]xtend [E]adjust [l]ower 1% [q]uit => ";
+static const char *const OUTCHECK_PROMPT_ACTIVE = "[s]tatus [p]ause [r]ewind [a]dvance [b]ypass [g]oto [c]heckpoint [f]inish [q]uit [i]gnore outfile => ";
+static const char *const OUTCHECK_PROMPT_PAUSED = "[s]tatus [r]esume [b]ypass [g]oto [c]heckpoint [f]inish [q]uit [i]gnore outfile => ";
+static const char *const RUNTIME_OUTCHECK_PROMPT_ACTIVE = "[s]tatus [p]ause [r]ewind [a]dvance [b]ypass [g]oto [c]heckpoint [f]inish [e]xtend [E]adjust [l]ower 1% [q]uit [i]gnore outfile => ";
+static const char *const RUNTIME_OUTCHECK_PROMPT_PAUSED = "[s]tatus [r]esume [b]ypass [g]oto [c]heckpoint [f]inish [e]xtend [E]adjust [l]ower 1% [q]uit [i]gnore outfile => ";
 
-static const char *terminal_prompt (const hashcat_ctx_t *hashcat_ctx)
+static const char *terminal_prompt (hashcat_ctx_t *hashcat_ctx)
 {
   const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
   const user_options_t *user_options = hashcat_ctx->user_options;
 
   const bool paused = (status_ctx->devices_status == STATUS_PAUSED) ? true : false;
+  const bool outcheck = outfile_check_ignore_available (hashcat_ctx);
 
   if (user_options->runtime > 0)
   {
+    if (outcheck == true) return (paused == true) ? RUNTIME_OUTCHECK_PROMPT_PAUSED : RUNTIME_OUTCHECK_PROMPT_ACTIVE;
+
     if (paused == true) return PROMPT_PAUSED_RT;
 
     return PROMPT_ACTIVE_RT;
   }
+
+  if (outcheck == true) return (paused == true) ? OUTCHECK_PROMPT_PAUSED : OUTCHECK_PROMPT_ACTIVE;
 
   if (paused == true) return PROMPT_PAUSED;
 
@@ -121,13 +139,17 @@ static const char *terminal_prompt (const hashcat_ctx_t *hashcat_ctx)
 //
 // Returns false when the user typed nothing, which is how a caller tells a bare Enter from an answer.
 
-static bool prompt_line (const char *prompt, char *buf, const size_t buf_sz)
+static bool prompt_line (hashcat_ctx_t *hashcat_ctx, const char *prompt, char *buf, const size_t buf_sz)
 {
+  if (is_stdin_terminal () == false) return false;
+
+  FILE *prompt_fp = (hashcat_ctx->user_options->stdout_flag == true) ? stderr : stdout;
+
   tty_fix ();
 
-  fprintf (stdout, "%s", prompt);
+  fprintf (prompt_fp, "%s", prompt);
 
-  fflush (stdout);
+  fflush (prompt_fp);
 
   char *line = fgets (buf, (int) buf_sz, stdin);
 
@@ -274,6 +296,36 @@ void goodbye_screen (hashcat_ctx_t *hashcat_ctx, const time_t proc_start, const 
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
 
+  u64 peak_memory_bytes = 0;
+
+  #if defined (_WIN)
+  PROCESS_MEMORY_COUNTERS_EX counters;
+
+  memset (&counters, 0, sizeof (counters));
+
+  counters.cb = sizeof (counters);
+
+  if (GetProcessMemoryInfo (GetCurrentProcess (), (PROCESS_MEMORY_COUNTERS *) &counters, sizeof (counters)) != 0)
+  {
+    peak_memory_bytes = (u64) counters.PeakWorkingSetSize;
+  }
+  #else
+  struct rusage usage;
+
+  memset (&usage, 0, sizeof (usage));
+
+  if (getrusage (RUSAGE_SELF, &usage) == 0)
+  {
+    #if defined (__APPLE__)
+    peak_memory_bytes = (u64) usage.ru_maxrss;
+    #else
+    peak_memory_bytes = (u64) usage.ru_maxrss * 1024;
+    #endif
+  }
+  #endif
+
+  pipe_profile_report (hashcat_ctx, peak_memory_bytes);
+
   if (user_options->quiet       == true) return;
   if (user_options->keyspace    == true) return;
   if (user_options->stdout_flag == true) return;
@@ -284,8 +336,19 @@ void goodbye_screen (hashcat_ctx_t *hashcat_ctx, const time_t proc_start, const 
   char start_buf[32]; memset (start_buf, 0, sizeof (start_buf));
   char stop_buf[32];  memset (stop_buf,  0, sizeof (stop_buf));
 
+  const time_t elapsed = (proc_stop >= proc_start) ? proc_stop - proc_start : 0;
+
+  struct tm elapsed_tm;
+
+  struct tm *elapsed_tmp = gmtime_r (&elapsed, &elapsed_tm);
+
+  char elapsed_buf[HCBUFSIZ_TINY]; memset (elapsed_buf, 0, sizeof (elapsed_buf));
+
+  format_timer_display (elapsed_tmp, elapsed_buf, sizeof (elapsed_buf));
+
   event_log_info_nn (hashcat_ctx, "Started: %s", ctime_r (&proc_start, start_buf));
   event_log_info_nn (hashcat_ctx, "Stopped: %s", ctime_r (&proc_stop,  stop_buf));
+  event_log_info    (hashcat_ctx, "Total Run Time: %s", elapsed_buf);
 }
 
 int setup_console (void)
@@ -320,33 +383,44 @@ int setup_console (void)
 
 void send_prompt (hashcat_ctx_t *hashcat_ctx)
 {
-  fprintf (stdout, "%s", terminal_prompt (hashcat_ctx));
+  if (is_stdin_terminal () == false) return;
 
-  fflush (stdout);
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  FILE *prompt_fp = (user_options->stdout_flag == true) ? stderr : stdout;
+
+  fprintf (prompt_fp, "%s", terminal_prompt (hashcat_ctx));
+
+  fflush (prompt_fp);
 }
 
 void clear_prompt (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx)
 {
-  // The prompt on screen is not always the one this would build now. Pausing swaps a longer line for
-  // a shorter one, and clearing by the shorter length leaves the tail of the longer one behind, so
-  // what has to be blanked is the widest prompt there is rather than the current one.
+  if (is_stdin_terminal () == false) return;
 
-  size_t prompt_sz = strlen (PROMPT_ACTIVE);
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
-  prompt_sz = MAX (prompt_sz, strlen (PROMPT_PAUSED));
+  FILE *prompt_fp = (user_options->stdout_flag == true) ? stderr : stdout;
+
+  size_t prompt_sz = MAX (strlen (PROMPT_ACTIVE), strlen (PROMPT_PAUSED));
+
   prompt_sz = MAX (prompt_sz, strlen (PROMPT_ACTIVE_RT));
   prompt_sz = MAX (prompt_sz, strlen (PROMPT_PAUSED_RT));
+  prompt_sz = MAX (prompt_sz, strlen (OUTCHECK_PROMPT_ACTIVE));
+  prompt_sz = MAX (prompt_sz, strlen (OUTCHECK_PROMPT_PAUSED));
+  prompt_sz = MAX (prompt_sz, strlen (RUNTIME_OUTCHECK_PROMPT_ACTIVE));
+  prompt_sz = MAX (prompt_sz, strlen (RUNTIME_OUTCHECK_PROMPT_PAUSED));
 
-  fputc ('\r', stdout);
+  fputc ('\r', prompt_fp);
 
   for (size_t i = 0; i < prompt_sz; i++)
   {
-    fputc (' ', stdout);
+    fputc (' ', prompt_fp);
   }
 
-  fputc ('\r', stdout);
+  fputc ('\r', prompt_fp);
 
-  fflush (stdout);
+  fflush (prompt_fp);
 }
 
 // Rewind and advance, which are the same move in the two directions. Both are offered on a letter and
@@ -414,6 +488,8 @@ static bool keypress_too_early (const u32 devices_status)
 
 static void keypress (hashcat_ctx_t *hashcat_ctx)
 {
+  if (is_stdin_terminal () == false) return;
+
   status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
   user_options_t *user_options = hashcat_ctx->user_options;
 
@@ -475,7 +551,7 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
 
         event_log_info (hashcat_ctx, NULL);
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
@@ -505,11 +581,70 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
 
         event_log_info (hashcat_ctx, NULL);
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
-      case 'e':
+      case 'g':
+      case 'G':
+
+        event_log_info (hashcat_ctx, NULL);
+
+        tty_fix ();
+
+        {
+          FILE *prompt_fp = (user_options->stdout_flag == true) ? stderr : stdout;
+
+          char request[64] = { 0 };
+
+          fprintf (prompt_fp, "Go to percentage (0-100) or one-based line/base position (>100); blank cancels: ");
+          fflush (prompt_fp);
+
+          const bool read_ok = (fgets (request, sizeof (request), stdin) != NULL);
+
+          bool too_long = false;
+
+          if (read_ok == true)
+          {
+            const size_t request_len = strlen (request);
+
+            if ((request_len > 0) && (request[request_len - 1] != '\n') && (request[request_len - 1] != '\r'))
+            {
+              int extra;
+
+              while (((extra = fgetc (stdin)) != '\n') && (extra != EOF)) { }
+
+              too_long = true;
+            }
+
+            request[strcspn (request, "\r\n")] = 0;
+          }
+
+          tty_break ();
+
+          event_log_info (hashcat_ctx, NULL);
+
+          if ((read_ok == false) || (request[0] == 0))
+          {
+            event_log_info (hashcat_ctx, "Go-to canceled.");
+          }
+          else if (too_long == true)
+          {
+            event_log_warning (hashcat_ctx, "Go-to value is too long.");
+          }
+          else
+          {
+            live_seek (hashcat_ctx, request);
+          }
+        }
+
+        event_log_info (hashcat_ctx, NULL);
+
+        if (show_prompt == true) send_prompt (hashcat_ctx);
+
+        break;
+
+      case 'E':
       {
         if (user_options->runtime == 0) break;
 
@@ -517,7 +652,7 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
 
         char answer[64];
 
-        const bool answered = prompt_line ("Seconds to add to the runtime limit, negative to shorten => ", answer, sizeof (answer));
+        const bool answered = prompt_line (hashcat_ctx, "Seconds to add to the runtime limit, negative to shorten => ", answer, sizeof (answer));
 
         if (answered == true)
         {
@@ -576,13 +711,13 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
             if (pause_time[pause_time_len - 1] == '\n') pause_time[pause_time_len - 1] = 0;
             if (pause_time[pause_time_len - 2] == '\r') pause_time[pause_time_len - 2] = 0;
 
-            event_log_info (hashcat_ctx, "Paused at %s", pause_time);
+            event_log_info (hashcat_ctx, "Worker action accepted: pause at %s", pause_time);
           }
 
           event_log_info (hashcat_ctx, NULL);
         }
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
@@ -631,7 +766,7 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
 
             format_timer_display (tmp, display_pause, HCBUFSIZ_TINY);
 
-            event_log_info (hashcat_ctx, "Resumed at %s (paused for %s)", resume_time, display_pause);
+            event_log_info (hashcat_ctx, "Worker action accepted: resume at %s (paused for %s)", resume_time, display_pause);
 
             hcfree (display_pause);
           }
@@ -639,7 +774,7 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
           event_log_info (hashcat_ctx, NULL);
         }
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
@@ -660,7 +795,7 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
 
         event_log_info (hashcat_ctx, NULL);
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
@@ -681,21 +816,100 @@ static void keypress (hashcat_ctx_t *hashcat_ctx)
 
         event_log_info (hashcat_ctx, NULL);
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
       case 'q':
+      case 'Q':
 
         event_log_info (hashcat_ctx, NULL);
 
-        myquit (hashcat_ctx);
+        if (myquit (hashcat_ctx) == 0)
+        {
+          event_log_info (hashcat_ctx, "Quit requested. Stopping candidate dispatch and waiting for active GPU kernels to return...");
+        }
+        else
+        {
+          event_log_info (hashcat_ctx, "Quit is already in progress or this session is no longer running.");
+        }
+
+        break;
+
+      case 'i':
+
+        event_log_info (hashcat_ctx, NULL);
+
+        if (outfile_check_ignore (hashcat_ctx) == true)
+        {
+          event_log_info (hashcat_ctx, "Ignoring --outfile-check-dir for the rest of this run.");
+        }
+        else
+        {
+          event_log_info (hashcat_ctx, "--outfile-check-dir is not active or is already being ignored.");
+        }
+
+        event_log_info (hashcat_ctx, NULL);
+
+        if (show_prompt == true) send_prompt (hashcat_ctx);
+
+        break;
+
+      case 'e':
+
+        if (user_options->runtime > 0)
+        {
+          event_log_info (hashcat_ctx, NULL);
+
+          if (status_ctx->runtime_status == STATUS_RUNNING)
+          {
+            event_log_info (hashcat_ctx, "Extend enabled. Runtime limit is paused.");
+
+            SuspendRuntime (hashcat_ctx);
+          }
+          else
+          {
+            event_log_info (hashcat_ctx, "Extend disabled. Runtime limit is running.");
+
+            ResumeRuntime (hashcat_ctx);
+          }
+
+          event_log_info (hashcat_ctx, NULL);
+        }
+
+        if (show_prompt == true) send_prompt (hashcat_ctx);
+
+        break;
+
+      case 'l':
+
+        if (user_options->runtime > 0)
+        {
+          event_log_info (hashcat_ctx, NULL);
+
+          const int runtime_lower_percent = LowerRuntime (hashcat_ctx);
+
+          if (runtime_lower_percent >= 0)
+          {
+            event_log_info (hashcat_ctx, "Runtime limit reduced by 1%% (%d%% total).", runtime_lower_percent);
+
+            status_display (hashcat_ctx);
+          }
+          else
+          {
+            event_log_info (hashcat_ctx, "Runtime limit is already reduced by 100%%.");
+          }
+
+          event_log_info (hashcat_ctx, NULL);
+        }
+
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
 
       default:
 
-        if (quiet == false) send_prompt (hashcat_ctx);
+        if (show_prompt == true) send_prompt (hashcat_ctx);
 
         break;
     }
@@ -1061,7 +1275,7 @@ void hash_info_single_json (json_ctx_t *js, hashcat_ctx_t *hashcat_ctx, user_opt
 
     char mode_key[16];
 
-    snprintf (mode_key, sizeof (mode_key), "%u", hashconfig->hash_mode);
+    hash_mode_to_string (hashconfig->hash_mode, mode_key, sizeof (mode_key));
 
     json_key (js, mode_key);
 
@@ -1362,7 +1576,11 @@ void hash_info_single (hashcat_ctx_t *hashcat_ctx, user_options_extra_t *user_op
     hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
     module_ctx_t *module_ctx = hashcat_ctx->module_ctx;
 
-    event_log_info (hashcat_ctx, "Hash mode #%u", hashconfig->hash_mode);
+    char hash_mode_buf[16];
+
+    hash_mode_to_string (hashconfig->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+    event_log_info (hashcat_ctx, "Hash mode #%s", hash_mode_buf);
     event_log_info (hashcat_ctx, "  Name................: %s", hashconfig->hash_name);
     event_log_info (hashcat_ctx, "  Category............: %s", strhashcategory (hashconfig->hash_category));
     event_log_info (hashcat_ctx, "  Slow.Hash...........: %s", (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL) ? "No" : "Yes");
@@ -3863,12 +4081,12 @@ static void status_display_bridge_speed (hashcat_ctx_t *hashcat_ctx, const hashc
 
 void status_display (hashcat_ctx_t *hashcat_ctx)
 {
-  const bridge_ctx_t   *bridge_ctx   = hashcat_ctx->bridge_ctx;
-  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
-  const hwmon_ctx_t    *hwmon_ctx    = hashcat_ctx->hwmon_ctx;
-  const pubkey_ctx_t   *pubkey_ctx   = hashcat_ctx->pubkey_ctx;
-  const user_options_t *user_options = hashcat_ctx->user_options;
-
+  const bridge_ctx_t         *bridge_ctx         = hashcat_ctx->bridge_ctx;
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const hwmon_ctx_t          *hwmon_ctx          = hashcat_ctx->hwmon_ctx;
+  const pubkey_ctx_t         *pubkey_ctx         = hashcat_ctx->pubkey_ctx;
+  const status_ctx_t         *status_ctx         = hashcat_ctx->status_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
   if (user_options->machine_readable == true)
@@ -3923,9 +4141,13 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
     "Status...........: %s",
     hashcat_status->status_string);
 
+  char hash_mode_buf[16];
+
+  hash_mode_to_string (hashconfig->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
   event_log_info (hashcat_ctx,
-    "Hash.Mode........: %u (%s)",
-    hashconfig->hash_mode,
+    "Hash.Mode........: %s (%s)",
+    hash_mode_buf,
     hashcat_status->hash_name);
 
   event_log_info (hashcat_ctx,
@@ -3996,6 +4218,13 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
   "Time.Estimated...: %s (%s)",
   hashcat_status->time_estimated_absolute,
   hashcat_status->time_estimated_relative);
+
+  if (status_ctx->runtime_lower_percent > 0)
+  {
+    event_log_info (hashcat_ctx,
+      "Runtime.Reduced.: %u%% of original limit",
+      status_ctx->runtime_lower_percent);
+  }
 
   if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
   {
@@ -4102,6 +4331,59 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       event_log_info (hashcat_ctx,
         "Guess.Mod........: File (%s), Left Side",
         hashcat_status->guess_mod);
+
+      break;
+
+    case GUESS_MODE_COMBINATOR_MULTI:
+
+      event_log_info (hashcat_ctx,
+        "Guess.Files......: %d wordlists, concatenated in command-line order",
+        hashcat_ctx->combinator_ctx->dicts_cnt);
+
+      for (int i = 0; i < hashcat_ctx->combinator_ctx->dicts_cnt; i++)
+      {
+        event_log_info (hashcat_ctx,
+          "Guess.File.#%02d..: %s",
+          i + 1,
+          hashcat_ctx->combinator_ctx->dicts[i]);
+      }
+
+      break;
+
+    case GUESS_MODE_MULTI_HYBRID:
+
+      event_log_info (hashcat_ctx,
+        "Guess.Pipeline...: %u stages, processed left to right",
+        hashcat_ctx->mask_ctx->attack13_stages_cnt);
+
+      event_log_info (hashcat_ctx,
+        "Guess.Rule.Scope.: each rule stage transforms the complete prefix to its left");
+
+      if (hashcat_ctx->mask_ctx->attack13_gpu_amplified == true)
+      {
+        event_log_info (hashcat_ctx,
+          "Guess.GPU.Amp....: %" PRIu64 " candidates per host prefix (stages #%02u-#%02u)",
+          hashcat_ctx->mask_ctx->attack13_amplifier,
+          hashcat_ctx->mask_ctx->attack13_host_stages_cnt + 1,
+          hashcat_ctx->mask_ctx->attack13_stages_cnt);
+      }
+
+      for (u32 i = 0; i < hashcat_ctx->mask_ctx->attack13_stages_cnt; i++)
+      {
+        const attack13_stage_t *stage = &hashcat_ctx->mask_ctx->attack13_stages[i];
+
+        const char *stage_name = "Rules";
+
+        if      (stage->type == ATTACK13_STAGE_WORDLIST) stage_name = "Wordlist";
+        else if (stage->type == ATTACK13_STAGE_MASK)     stage_name = "Mask";
+
+        event_log_info (hashcat_ctx,
+          "Guess.Stage.#%02u..: %s (%s) [%" PRIu64 "]",
+          i + 1,
+          stage_name,
+          stage->source,
+          stage->candidates);
+      }
 
       break;
 
@@ -4317,6 +4599,35 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       break;
   }
 
+  if (user_options_extra->whole_candidate_rules == true)
+  {
+    if (user_options->rp_files_cnt > 0)
+    {
+      char *rules_file = status_get_rules_file (hashcat_ctx);
+
+      event_log_info (hashcat_ctx,
+        "Guess.Rules......: Rules (%s), Whole Candidate",
+        rules_file);
+
+      hcfree (rules_file);
+    }
+    else
+    {
+      event_log_info (hashcat_ctx,
+        "Guess.Rules......: Rules (Generated), Whole Candidate");
+    }
+  }
+
+  if (candidate_policy_active (user_options) == true)
+  {
+    event_log_info (hashcat_ctx,
+      "Candidate.Policy.: upper>=%u, lower>=%u, digit>=%u, symbol>=%u (final candidate)",
+      user_options->candidate_min_upper,
+      user_options->candidate_min_lower,
+      user_options->candidate_min_digit,
+      user_options->candidate_min_symbol);
+  }
+
   switch (hashcat_status->guess_mode)
   {
     case GUESS_MODE_STRAIGHT_FILE:
@@ -4386,22 +4697,28 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
       break;
 
     case GUESS_MODE_MASK:
-
-      event_log_info (hashcat_ctx,
-        "Guess.Queue......: %u/%u (%.02f%%)",
-        hashcat_status->guess_base_offset,
-        hashcat_status->guess_base_count,
-        hashcat_status->guess_base_percent);
-
-      break;
-
     case GUESS_MODE_MASK_CS:
 
-      event_log_info (hashcat_ctx,
-        "Guess.Queue......: %u/%u (%.02f%%)",
-        hashcat_status->guess_base_offset,
-        hashcat_status->guess_base_count,
-        hashcat_status->guess_base_percent);
+      // A -a 3 mask file is a queue of one mask per line, and the name the user gave it on the
+      // command line says which masks are in that queue, so it goes beside the position in it.
+
+      if (hashcat_ctx->mask_ctx->mask_from_file == true)
+      {
+        event_log_info (hashcat_ctx,
+          "Guess.Queue......: %u/%u (%.02f%%) [%s]",
+          hashcat_status->guess_base_offset,
+          hashcat_status->guess_base_count,
+          hashcat_status->guess_base_percent,
+          user_options_extra->hc_workv[0]);
+      }
+      else
+      {
+        event_log_info (hashcat_ctx,
+          "Guess.Queue......: %u/%u (%.02f%%)",
+          hashcat_status->guess_base_offset,
+          hashcat_status->guess_base_count,
+          hashcat_status->guess_base_percent);
+      }
 
       break;
 
@@ -4575,6 +4892,12 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
         hc_percent_display (hashcat_status->recovered_limit_percent));
     }
   }
+  else
+  {
+    event_log_info (hashcat_ctx, "Remaining........: %u (%.2f%%) Digests", digests_remain, hc_percent_display (digests_remain_percent));
+  }
+
+  event_log_info (hashcat_ctx, "Recovered/Time...: %s", hashcat_status->cpt);
 
   // How far a protected run has got is itself worth withholding. On a job that takes days, handing
   // over the exact offset would let the operator restart without encryption and skip straight to
@@ -4845,46 +5168,51 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
-  // One row per device is one line per device on every status update, and on a twelve device box
-  // that buried everything under it. The salt moved up to Restore.Point because it is the same
-  // everywhere, and the amplifier and iteration ranges have the same width on every device, so only
-  // where each one starts differs. That fits several devices on one line.
-  //
-  // More devices than fit are not dropped, they are rotated: which ones are shown is drawn fresh on
-  // every status, so watching a few updates shows all of them. They stay ordered by device id, so
-  // the line reads the same way each time.
-
-  if (pubkey_ctx->enabled == true)
+  if (user_options->status_restore_sub == true)
   {
-    event_log_info (hashcat_ctx, "Restore.Sub......: [Protected]");
-  }
-  else
-  {
-    int shown[RESTORE_SUB_DEVICES_MAX];
-    int shown_cnt = 0;
-
-    status_sample_devices (hashcat_status, shown, &shown_cnt, RESTORE_SUB_DEVICES_MAX);
-
-    if (shown_cnt > 0)
+    if (bridge_ctx->enabled == true)
     {
-      char sub_buf[HCBUFSIZ_TINY];
+      const device_info_t *device_info = hashcat_status->device_info_buf + 0;
 
-      int sub_len = 0;
-
-      for (int i = 0; i < shown_cnt; i++)
+      if (pubkey_ctx->enabled == true)
       {
-        const device_info_t *device_info = hashcat_status->device_info_buf + shown[i];
-
-        sub_len += snprintf (sub_buf + sub_len, sizeof (sub_buf) - sub_len, "%s#%02u:%" PRIu64 "/%d",
-          (i == 0) ? "" : " ",
-          shown[i] + 1,
-          device_info->innerloop_pos_dev,
-          device_info->iteration_pos_dev);
-
-        if (sub_len >= (int) sizeof (sub_buf)) break;
+        event_log_info (hashcat_ctx, "Restore.Sub.#%02u..: [Protected]", 0 + 1);
       }
+      else
+      {
+        event_log_info (hashcat_ctx,
+          "Restore.Sub.#%02u..: Salt:%u Amplifier:%" PRIu64 "-%" PRIu64 " Iteration:%u-%u", 0 + 1,
+          device_info->salt_pos_dev,
+          device_info->innerloop_pos_dev,
+          device_info->innerloop_pos_dev + device_info->innerloop_left_dev,
+          device_info->iteration_pos_dev,
+          device_info->iteration_pos_dev + device_info->iteration_left_dev);
+      }
+    }
+    else
+    {
+      for (int device_id = 0; device_id < hashcat_status->device_info_cnt; device_id++)
+      {
+        const device_info_t *device_info = hashcat_status->device_info_buf + device_id;
 
-      event_log_info (hashcat_ctx, "Restore.Sub......: %s", sub_buf);
+        if (device_info->skipped_dev == true) continue;
+        if (device_info->skipped_warning_dev == true) continue;
+
+        if (pubkey_ctx->enabled == true)
+        {
+          event_log_info (hashcat_ctx, "Restore.Sub.#%02u..: [Protected]", device_id + 1);
+
+          continue;
+        }
+
+        event_log_info (hashcat_ctx,
+          "Restore.Sub.#%02u..: Salt:%u Amplifier:%" PRIu64 "-%" PRIu64 " Iteration:%u-%u", device_id + 1,
+          device_info->salt_pos_dev,
+          device_info->innerloop_pos_dev,
+          device_info->innerloop_pos_dev + device_info->innerloop_left_dev,
+          device_info->iteration_pos_dev,
+          device_info->iteration_pos_dev + device_info->iteration_left_dev);
+      }
     }
   }
 
@@ -4992,7 +5320,9 @@ void status_benchmark_machine_readable (hashcat_ctx_t *hashcat_ctx)
   const bridge_ctx_t *bridge_ctx = hashcat_ctx->bridge_ctx;
   const hashconfig_t *hashconfig = hashcat_ctx->hashconfig;
 
-  const u32 hash_mode = hashconfig->hash_mode;
+  char hash_mode_buf[16];
+
+  hash_mode_to_string (hashconfig->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
 
   hashcat_status_t *hashcat_status = (hashcat_status_t *) hcmalloc (sizeof (hashcat_status_t));
 
@@ -5005,7 +5335,7 @@ void status_benchmark_machine_readable (hashcat_ctx_t *hashcat_ctx)
 
   if (bridge_ctx->enabled == true)
   {
-    event_log_info (hashcat_ctx, "%u:%u:%u:%u:%.2f:%" PRIu64, 0, hash_mode, 0, 0, hashcat_status->exec_msec_all, (u64) (hashcat_status->hashes_msec_all * 1000));
+    event_log_info (hashcat_ctx, "%u:%s:%u:%u:%.2f:%" PRIu64, 0, hash_mode_buf, 0, 0, hashcat_status->exec_msec_all, (u64) (hashcat_status->hashes_msec_all * 1000));
   }
   else
   {
@@ -5016,7 +5346,7 @@ void status_benchmark_machine_readable (hashcat_ctx_t *hashcat_ctx)
       if (device_info->skipped_dev == true) continue;
       if (device_info->skipped_warning_dev == true) continue;
 
-      event_log_info (hashcat_ctx, "%u:%u:%u:%u:%.2f:%" PRIu64, device_id + 1, hash_mode, device_info->corespeed_dev, device_info->memoryspeed_dev, device_info->exec_msec_dev, (u64) (device_info->hashes_msec_dev_benchmark * 1000));
+      event_log_info (hashcat_ctx, "%u:%s:%u:%u:%.2f:%" PRIu64, device_id + 1, hash_mode_buf, device_info->corespeed_dev, device_info->memoryspeed_dev, device_info->exec_msec_dev, (u64) (device_info->hashes_msec_dev_benchmark * 1000));
     }
   }
 

@@ -151,6 +151,7 @@ int myabort_checkpoint (hashcat_ctx_t *hashcat_ctx);
 int myabort_finish (hashcat_ctx_t *hashcat_ctx);
 int myabort (hashcat_ctx_t *hashcat_ctx);
 int myquit (hashcat_ctx_t *hashcat_ctx);
+int live_seek (hashcat_ctx_t *hashcat_ctx, const char *request);
 int bypass (hashcat_ctx_t *hashcat_ctx);
 int bypass_seek_step (hashcat_ctx_t *hashcat_ctx, const int direction);
 u128 seek_position (const hashcat_ctx_t *hashcat_ctx);
@@ -159,6 +160,9 @@ void seek_apply (hashcat_ctx_t *hashcat_ctx);
 int runtime_adjust (hashcat_ctx_t *hashcat_ctx, const int seconds);
 int SuspendThreads (hashcat_ctx_t *hashcat_ctx);
 int ResumeThreads (hashcat_ctx_t *hashcat_ctx);
+int SuspendRuntime (hashcat_ctx_t *hashcat_ctx);
+int ResumeRuntime (hashcat_ctx_t *hashcat_ctx);
+int LowerRuntime (hashcat_ctx_t *hashcat_ctx);
 int stop_at_checkpoint (hashcat_ctx_t *hashcat_ctx);
 int finish_after_attack (hashcat_ctx_t *hashcat_ctx);
 

@@ -1,41 +1,29 @@
+# Build shooter_hashcat on Linux
 
-# Hashcat Build Documentation
+The source baseline is Hashcat 8.0.0. The historical Linux instructions below
+have not been revalidated as part of the isolated Windows integration.
 
-**Revision**: 1.8  
-**Author**: See `docs/credits.txt`
+These instructions build the current Shooter source natively on 64-bit Linux.
+They were verified on Ubuntu 24.04 with Clang 18 and stable Rust.
 
----
+## Ubuntu prerequisites
 
-## Requirements
-
-A C compiler and `make`. That is everything for the program and for every plugin but one.
-
-One optional hash mode needs a language toolchain, and a build without it skips that mode, says why,
-and produces everything else:
-
-- Mode `74000` needs Rust 1.85 or newer, which `rustup` provides. See
-  `docs/hashcat-rust-plugin-requirements.md`.
-- Mode `73000` needs no toolchain at all. It starts `python3` as a separate program at run time, so a
-  Python 3 on `PATH` is all it asks for, and only when you use it. See
-  `docs/hashcat-python-plugin-requirements.md`.
-
----
-
-## Building Hashcat, step by step
-
-### Step 1: Clone the Hashcat repository
+Install the C/C++ compiler, build tools, OpenSSL headers, and Python headers:
 
 ```bash
-$ git clone https://github.com/hashcat/hashcat.git
-$ cd hashcat
+sudo apt update
+sudo apt install --no-install-recommends \
+  build-essential clang curl git libssl-dev make pkg-config python3-dev
 ```
 
----
-
-### Step 2: Build Hashcat
+Shooter includes Rust bridges and feeds that use Rust edition 2024. Install a
+current stable toolchain with `rustup`; an older distribution-provided Cargo
+may be unable to read their manifests:
 
 ```bash
-$ make clean && make
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
+  -y --profile minimal --default-toolchain stable
+source "$HOME/.cargo/env"
 ```
 
 The build produces `libhashcat.so.8.2` next to the `hashcat` binary. It holds the core, and the
@@ -44,59 +32,52 @@ the tree is copied somewhere else, and it is found beside the binary without any
 environment. `make SHARED=0` builds the older arrangement instead, where every plugin carries its
 own copy of the core.
 
----
+## Clone and build
 
-### Step 3 (Optional): Check the build
-
-```bash
-$ tools/test_package.sh
-```
-
-The binary is started, made to load every module, made to produce candidates through a feed, and
-made to compile a kernel and crack a hash. It reads the directory you give it, the current one by
-default, so it checks an unpacked archive the same way it checks a build tree. The last group of
-checks needs one OpenCL device and a CPU is enough for all of them, `--no-device` leaves that group
-out.
-
----
-
-### Step 4 (Optional): Install Hashcat (Linux only)
+Clone this repository, not the original Hashcat repository:
 
 ```bash
-$ make install
+git clone https://github.com/Shooter3k/shooter_hashcat.git
+cd shooter_hashcat
+make -j"$(nproc)" ENABLE_LTO=0 CC=clang CXX=clang++
 ```
 
-Hashcat will use the following locations depending on your environment:
+The main executable is `hashcat` in the repository root. Confirm it starts:
 
-| Condition                                   | Session Files                          | Kernel Cache                          | Potfiles                              |
-|--------------------------------------------|----------------------------------------|---------------------------------------|----------------------------------------|
-| `$XDG_DATA_HOME` and `$XDG_CACHE_HOME` set | `$XDG_DATA_HOME/hashcat/sessions/`     | `$XDG_CACHE_HOME/hashcat/cache/kernels/`    | `$XDG_DATA_HOME/hashcat/`              |
-| Only `$XDG_DATA_HOME` set                  | `$XDG_DATA_HOME/hashcat/sessions/`     | `$HOME/.cache/hashcat/cache/`               | `$XDG_DATA_HOME/hashcat/`              |
-| Only `$XDG_CACHE_HOME` set                 | `$HOME/.local/share/hashcat/sessions/` | `$XDG_CACHE_HOME/hashcat/cache/kernels/`    | `$HOME/.local/share/hashcat/`          |
-| None of the above                          | `$HOME/.local/share/hashcat/sessions/` | `$HOME/.cache/hashcat/cache/`               | `$HOME/.local/share/hashcat/`          |
+```bash
+./hashcat --version
+```
 
----
-## Building Hashcat for Android
+Warnings about deprecated OpenSSL functions do not make the build fail. If
+Python development headers are omitted, Hashcat can also warn that Python
+plugin modes 72000 or 73000 were skipped.
 
-See: [BUILD_Android.md](BUILD_Android.md)
+## Shared-library build
 
----
+To build Hashcat with `libhashcat.so`, clean the previous objects and set
+`SHARED=1`:
 
-## Building Hashcat with Docker
+```bash
+make clean
+SHARED=1 make -j"$(nproc)" ENABLE_LTO=0 CC=clang CXX=clang++
+```
 
-See: [BUILD_Docker.md](BUILD_Docker.md)
+Shooter compiles every bundled mdxfind static library with `-fPIC`, so both
+normal and shared Linux builds can link `bridges/bridge_mdxfind.so`.
 
----
+## Install
 
-## Building Hashcat for Windows
+Installation is optional:
 
-| Method                                 | Documentation                        |
-|----------------------------------------|--------------------------------------|
-| From macOS                             | [BUILD_macOS.md](BUILD_macOS.md)     |
-| Using Windows Subsystem for Linux (WSL)| [BUILD_WSL.md](BUILD_WSL.md)         |
-| Using Cygwin                           | [BUILD_CYGWIN.md](BUILD_CYGWIN.md)   |
-| Using MSYS2                            | [BUILD_MSYS2.md](BUILD_MSYS2.md)     |
-| From Linux                             | Run: `make win`                      |
+```bash
+sudo make install
+```
+
+Without custom XDG variables, session files are stored under
+`$HOME/.local/share/hashcat/sessions`, cached kernels under
+`$HOME/.cache/hashcat`, and the potfile under `$HOME/.local/share/hashcat`.
+
+## Other targets
 
 The Windows build produces `hashcat-8.2.dll` beside `hashcat.exe`. It holds the core, and the
 executable, the modules, the bridges and the feeds all import from it, so it has to travel with
@@ -104,8 +85,27 @@ them. Windows searches the directory of the executable, so nothing has to be set
 `make win SHARED=0` builds the older arrangement instead, where every plugin carries its own copy of
 the core.
 
----
+Shooter currently validates native Linux and Windows targets in CI. macOS and
+BSD are not currently claimed as supported targets for Shooter's additional
+bridges and feeds.
 
-## Done
+## Shared core and package check
 
-Enjoy your fresh **Hashcat** binaries!
+The default Linux build places the versioned shared core beside the executable.
+Use `make SHARED=0` for the legacy arrangement where each plugin contains its
+own core copy. After either build, verify the assembled directory without
+requiring a compute device:
+
+```bash
+bash tools/test_package.sh . --no-device
+```
+
+## Reporting runtime errors
+
+When a normal Hashcat error occurs, Shooter creates one file named like
+`shooter_hashcat-error-YYYYMMDD-HHMMSS-PID.log` in the directory where it was
+started and prints the exact path. Review the file before sharing it because
+arguments, paths, or an individual malformed input line may be private.
+`--brain-password` values are redacted automatically. See the
+[automatic error-report guide](docs/error-reports.md) for the recorded fields
+and the small number of failures that can prevent a report from being written.

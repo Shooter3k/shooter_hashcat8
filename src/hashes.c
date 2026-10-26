@@ -2361,11 +2361,48 @@ int check_cracked (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 
     if (hashes->salts_done == hashes->salts_cnt) mycracked (hashcat_ctx);
 
+    if (user_options->multi_hash_modes_shared == true)
+    {
+      const int output_mode = (cracked[i].extra1 == 0) ? -1 : (int) cracked[i].extra1 - 1;
+      bool requested = false;
+
+      for (u32 mode_pos = 0; mode_pos < user_options->multi_hash_modes_cnt; mode_pos++)
+      {
+        if (user_options->multi_hash_modes_buf[mode_pos] == output_mode)
+        {
+          requested = true;
+
+          break;
+        }
+      }
+
+      if (requested == false)
+      {
+        event_log_error (hashcat_ctx, "Shared multi-hash kernel returned an invalid result mode (%d).", output_mode);
+
+        rc = -1;
+
+        break;
+      }
+
+      user_options->multi_hash_mode_output = output_mode;
+    }
+
     rc = check_hash (hashcat_ctx, device_param, &cracked[i]);
+
+    user_options->multi_hash_mode_output = -1;
 
     if (rc == -1)
     {
       break;
+    }
+
+    if (((i + 1) % 4096) == 0)
+    {
+      potfile_batch_end (hashcat_ctx);
+      outfile_batch_end (hashcat_ctx);
+      outfile_batch_begin (hashcat_ctx);
+      potfile_batch_begin (hashcat_ctx);
     }
 
     if (hashconfig->opts_type & OPTS_TYPE_PT_NEVERCRACK)
@@ -5370,7 +5407,9 @@ int hashes_init_stage1 (hashcat_ctx_t *hashcat_ctx)
     }
     else
     {
-      if (hashes_cnt > RADIX_SORT_THRESHOLD)
+      const char *disable_radix = getenv ("HASHCAT_HASH_SORT_RADIX_DISABLE");
+
+      if ((hashes_cnt > RADIX_SORT_THRESHOLD) && ((disable_radix == NULL) || (disable_radix[0] == 0) || (disable_radix[0] == '0')))
       {
         if (hc_radix_sort_by_digest (&hashes_buf, &hashes_cnt, hashconfig, &hashes->digests_buf, hashconfig->dgst_size) != 0)
         {

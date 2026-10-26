@@ -84,8 +84,8 @@ ln -s /system/lib/android.hardware.graphics.common-V5-ndk.so $PREFIX/opt/vendor/
 ### Step 4: Clone and Build Hashcat
 
 ```bash
-git clone --depth 1 https://github.com/hashcat/hashcat.git
-cd hashcat
+git clone --depth 1 https://github.com/Shooter3k/shooter_hashcat.git
+cd shooter_hashcat
 make clean; make
 ```
 

@@ -8,6 +8,7 @@
 // basic tools
 
 #include "types.h"
+#include "mdxfind_modes.h"
 #include "folder.h"
 #include "memory.h"
 #include "shared.h"
@@ -48,6 +49,8 @@
 #include "restore.h"
 #include "selftest.h"
 #include "status.h"
+#include "stdout.h"
+#include "generic.h"
 #include "status_rc.h"
 #include "feed_ctx.h"
 #include "straight.h"
@@ -346,6 +349,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   status_ctx->words_off = 0;
   status_ctx->words_cur = 0;
+  status_ctx->words_seek_guard = 0;
 
   status_ctx->seek_pending = false;
   status_ctx->seek_target  = 0;
@@ -554,11 +558,20 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
   status_ctx->words_skip  = 0;
   status_ctx->words_limit = 0;
 
+  u64 window_skip  = user_options->skip;
+  u64 window_limit = user_options->limit;
+
+  if ((user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID) && (mask_ctx->attack13_gpu_amplified == true))
+  {
+    window_skip  /= mask_ctx->attack13_amplifier;
+    window_limit /= mask_ctx->attack13_amplifier;
+  }
+
   const bool one_round = ((mask_ctx->masks_cnt <= 1) && (straight_ctx->dicts_cnt <= 1));
 
-  if (user_options->skip > walk_first)
+  if (window_skip > walk_first)
   {
-    status_ctx->words_skip = user_options->skip - walk_first;
+    status_ctx->words_skip = window_skip - walk_first;
 
     // A queue of rounds passes over one the window does not reach. A single round has nothing to pass
     // over to, so a --skip past its end is the command line mistake it always was and the keyspace
@@ -579,9 +592,9 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
-  if (user_options->limit > 0)
+  if (window_limit > 0)
   {
-    if (user_options->limit <= walk_first)
+    if (window_limit <= walk_first)
     {
       status_ctx->devices_status = STATUS_EXHAUSTED;
 
@@ -590,7 +603,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
       return 0;
     }
 
-    status_ctx->words_limit = user_options->limit - walk_first;
+    status_ctx->words_limit = window_limit - walk_first;
   }
 
   // A restored session is already where it belongs, and --restore overrides --skip.
@@ -687,6 +700,11 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
+  if (user_options->stdout_flag == true)
+  {
+    stdout_restore_reset (hashcat_ctx, status_ctx->words_off);
+  }
+
   #ifdef WITH_BRAIN
   if (user_options->brain_client == true)
   {
@@ -766,6 +784,13 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
    */
 
   backend_ctx_devices_sync_tuning (hashcat_ctx);
+
+  /**
+   * Persist successful RTX 4090 autotuning after all device threads have
+   * completed and identical-device results have been synchronized.
+   */
+
+  autotune_cache_finalize (hashcat_ctx);
 
   /**
    * autotune modified kernel_accel, which modifies backend_ctx->kernel_power_all
@@ -851,6 +876,21 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   for (;;)
   {
+    if (round_continues == false) EVENT (EVENT_CRACKER_STARTING);
+
+    hc_thread_mutex_lock (status_ctx->mux_dispatcher);
+    status_ctx->checkpoint_threads_active = 0;
+    status_ctx->checkpoint_threads_waiting = 0;
+
+    for (int device_idx = 0; device_idx < backend_ctx->backend_devices_cnt; device_idx++)
+    {
+      const hc_device_param_t *dp = &backend_ctx->devices_param[device_idx];
+
+      if ((dp->skipped == false) && (dp->skipped_warning == false)) status_ctx->checkpoint_threads_active++;
+    }
+
+    hc_thread_mutex_unlock (status_ctx->mux_dispatcher);
+
     calc_threads_live = 0;
 
     for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
@@ -908,6 +948,11 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
   }
 
   status_ctx->seek_pending = false;
+
+  if (status_ctx->devices_status == STATUS_QUIT)
+  {
+    event_log_info (hashcat_ctx, "All GPU workers stopped. Saving final status and shutting down session services...");
+  }
 
   hcfree (c_threads);
 
@@ -1039,7 +1084,7 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
   if (hashcat_get_status (hashcat_ctx, status_ctx->hashcat_status_final) == -1)
   {
-    fprintf (stderr, "Initialization problem: the hashcat status monitoring function returned an unexpected value\n");
+    event_log_error (hashcat_ctx, "Initialization problem: the hashcat status monitoring function returned an unexpected value");
   }
 
   status_ctx->accessible = false;
@@ -1098,40 +1143,67 @@ static int inner2_loop (hashcat_ctx_t *hashcat_ctx)
 
     while ((induct_ctx->induction_dictionaries_cnt) && (induct_stop == false))
     {
+      bool stop_induction = false;
+
       for (induct_ctx->induction_dictionaries_pos = 0; induct_ctx->induction_dictionaries_pos < induct_ctx->induction_dictionaries_cnt; induct_ctx->induction_dictionaries_pos++)
       {
         if (status_ctx->devices_status == STATUS_EXHAUSTED)
         {
-          if (round_failed (hashcat_ctx, inner2_loop (hashcat_ctx)) == -10) rc_induction = -10;
+          const int rc_inner2 = inner2_loop (hashcat_ctx);
 
-          if (status_ctx->run_main_level3 == false) break;
+          if (round_failed (hashcat_ctx, rc_inner2) == -10)
+          {
+            rc_induction = -10;
+            stop_induction = true;
+
+            break;
+          }
+
+          // A per-round wordlist feed still has this induction dictionary
+          // mapped here. Close it before unlinking, which is required on
+          // Windows and harmless on platforms that allow unlink-while-open.
+
+          generic_ctx_base_round_close (hashcat_ctx);
+
+          straight_ctx->dict = NULL;
+
+          if (rc_inner2 == -1)
+          {
+            induct_ctx_scan_free (hashcat_ctx);
+
+            return -1;
+          }
+
+          // A fully cracked hash list no longer needs either the consumed
+          // input or any loopback output it produced. Abort and quit states,
+          // however, preserve the current induction file for recovery.
+
+          if ((status_ctx->run_main_level3 == false) && (status_ctx->devices_status != STATUS_CRACKED))
+          {
+            stop_induction = true;
+
+            break;
+          }
         }
 
-        // the round that just finished still holds this file open, and Windows will not delete a
-        // file that is open. Give the instance up first, then delete.
+        const char *induction_dictionary = induct_ctx->induction_dictionaries[induct_ctx->induction_dictionaries_pos];
 
-        generic_ctx_base_close (hashcat_ctx);
-
-        const char *consumed = induct_ctx->induction_dictionaries[induct_ctx->induction_dictionaries_pos];
-
-        if (unlink (consumed) == -1)
+        if (unlink (induction_dictionary) == -1)
         {
-          // a dictionary that cannot be deleted would be found again by the next scan and read
-          // forever, so stop inducting rather than spin. Whatever has been cracked so far stands.
+          event_log_error (hashcat_ctx, "Failed to remove consumed induction dictionary %s: %s", induction_dictionary, strerror (errno));
 
-          event_log_warning (hashcat_ctx, "%s: %s", consumed, strerror (errno));
-          event_log_warning (hashcat_ctx, "Induction is stopping because that file would otherwise be read again.");
-          event_log_warning (hashcat_ctx, NULL);
+          induct_ctx_scan_free (hashcat_ctx);
 
-          induct_stop = true;
-
-          break;
+          return -1;
         }
       }
 
-      if (induct_stop == true) break;
+      if (stop_induction == true)
+      {
+        induct_ctx_scan_free (hashcat_ctx);
 
-      // induct_ctx_scan () owns the previous scan now, strings included
+        break;
+      }
 
       if (induct_ctx_scan (hashcat_ctx) == -1) return -1;
     }
@@ -1284,7 +1356,12 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   status_ctx->run_thread_level1 = true;
   status_ctx->run_thread_level2 = true;
 
-  if (iteration) backend_session_context_reset (hashcat_ctx);
+  if (iteration && (backend_session_context_reset (hashcat_ctx) == -1))
+  {
+    outer_loop_destroy (hashcat_ctx);
+
+    return -10;
+  }
 
   /**
    * setup variables and buffers depending on hash_mode
@@ -1417,7 +1494,31 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
   {
     if (hashes->hashes_cnt == 0)
     {
-      event_log_error (hashcat_ctx, "No hashes loaded.");
+      const bool optimized_kernel_active = (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL) != 0;
+
+      if ((optimized_kernel_active == true) && (hashconfig->has_pure_kernel == true))
+      {
+        status_ctx->optimized_kernel_parse_all_failed = true;
+
+        event_log_warning (hashcat_ctx, "All input hashes were rejected while -O was active.");
+      }
+      else
+      {
+        if (user_options->multi_hash_modes_chgd == true)
+        {
+          char hash_mode_buf[16];
+
+          hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+          event_log_warning (hashcat_ctx, "Multi-hash mode %s skipped: no compatible hashes were loaded.", hash_mode_buf);
+
+          outer_loop_destroy (hashcat_ctx);
+
+          return 1;
+        }
+
+        event_log_error (hashcat_ctx, "No hashes loaded.");
+      }
 
       event_log_advice (hashcat_ctx, "The format this hash-mode expects is shown by --hash-info -m %d, and docs/hashcat-example-hashes.md has an example hash for every hash-mode.", user_options->hash_mode);
       event_log_advice (hashcat_ctx, NULL);
@@ -1564,6 +1665,17 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
     outer_loop_destroy (hashcat_ctx);
 
     return -1;
+  }
+
+  /**
+   * Reconcile existing third-party outfile results before allocating the
+   * cracking backend. The same scan positions are reused by the runtime
+   * watcher, so a partial match does not immediately reread every file.
+   */
+
+  if (status_ctx->devices_status != STATUS_CRACKED)
+  {
+    if (outfile_check_preflight (hashcat_ctx) == -1) return -1;
   }
 
   /**
@@ -1725,6 +1837,8 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
    * generic mode init
    */
 
+  EVENT (EVENT_CANDIDATE_SOURCE_PRE);
+
   // Ahead of the combinator, because -a 1 amplifies with a wordlist and the number of amplifier words
   // is a feed instance's keyspace. Ahead of the mask too, which is the other way round: -a 6 and -a 7
   // amplify with the mask and the mask is only sized once per round, so the feed keyspace is left in
@@ -1839,6 +1953,31 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
     outer_loop_destroy (hashcat_ctx);
 
     return -1;
+  }
+
+  EVENT (EVENT_CANDIDATE_SOURCE_POST);
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    if (straight_ctx_attack13_amplifier_init (hashcat_ctx) == -1) return -1;
+
+    if (mask_ctx->attack13_gpu_amplified == true)
+    {
+      for (u32 i = 0; i < mask_ctx->attack13_host_stages_cnt; i++)
+      {
+        const attack13_stage_t *stage = &mask_ctx->attack13_stages[i];
+
+        if (stage->type != ATTACK13_STAGE_WORDLIST) continue;
+
+        // The sparse generic feed index avoids rescanning a large outer wordlist whenever another
+        // device receives a distant mode-13 prefix range. It is useful even when masks or rules
+        // appear before the first host-side wordlist.
+
+        if (generic_ctx_base_round (hashcat_ctx, stage->source) == -1) return -1;
+
+        break;
+      }
+    }
   }
 
   EVENT (EVENT_CANDIDATE_SOURCE_POST);
@@ -1978,7 +2117,11 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   if (bridges_salt_prepare (hashcat_ctx) == false)
   {
-    event_log_error (hashcat_ctx, "Bridge salt preparation for hash-mode '%u' failed.", user_options->hash_mode);
+    char hash_mode_buf[16];
+
+    hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+    event_log_error (hashcat_ctx, "Bridge salt preparation for hash-mode '%s' failed.", hash_mode_buf);
 
     outer_loop_destroy (hashcat_ctx);
 
@@ -2005,6 +2148,28 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   if (backend_session_begin (hashcat_ctx) == -1)
   {
+    // backend_session_begin() can fail after allocating host buffers and CUDA resources. Always
+    // release the partial session here; otherwise a CUDA startup retry inherits the memory pressure
+    // that made the previous attempt fail.
+
+    backend_session_destroy (hashcat_ctx);
+
+    #ifdef WITH_BRAIN
+    brain_ctx_destroy       (hashcat_ctx);
+    #endif
+
+    bridges_salt_destroy    (hashcat_ctx);
+    bridges_destroy         (hashcat_ctx);
+    bitmap_ctx_destroy      (hashcat_ctx);
+    combinator_ctx_destroy  (hashcat_ctx);
+    cpt_ctx_destroy         (hashcat_ctx);
+    hashconfig_destroy      (hashcat_ctx);
+    hashes_destroy          (hashcat_ctx);
+    mask_ctx_destroy        (hashcat_ctx);
+    status_progress_destroy (hashcat_ctx);
+    generic_ctx_destroy     (hashcat_ctx);
+    straight_ctx_destroy    (hashcat_ctx);
+
     if (user_options->benchmark == true)
     {
       // with no device left no later hash mode can run either, so that one ends the sweep
@@ -2183,7 +2348,7 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
     * Outfile remove
     */
 
-  if (user_options->keyspace == false && user_options->stdout_flag == false && user_options->speed_only == false)
+  if (user_options->keyspace == false && user_options->speed_only == false)
   {
     if (hc_thread_create_ok (inner_threads[inner_threads_cnt], thread_monitor, hashcat_ctx) == true)
     {
@@ -2367,6 +2532,11 @@ static int outer_loop (hashcat_ctx_t *hashcat_ctx, const int iteration)
 
   backend_session_destroy (hashcat_ctx);
 
+  if (status_ctx->devices_status == STATUS_QUIT)
+  {
+    event_log_info (hashcat_ctx, "GPU resources released. Finalizing restore and session files...");
+  }
+
   // clean up
 
   outer_loop_destroy (hashcat_ctx);
@@ -2381,6 +2551,10 @@ static void event_stub (MAYBE_UNUSED const u32 id, MAYBE_UNUSED hashcat_ctx_t *h
 
 int hashcat_init (hashcat_ctx_t *hashcat_ctx, void (*event) (const u32, struct hashcat_ctx *, const void *, const size_t))
 {
+  memset (hashcat_ctx->pipe_profile_msec, 0, sizeof (hashcat_ctx->pipe_profile_msec));
+  hashcat_ctx->pipe_profile_launches = 0;
+  hashcat_ctx->pipe_profile_candidates = 0;
+
   if (event == NULL)
   {
     hashcat_ctx->event = event_stub;
@@ -2397,6 +2571,7 @@ int hashcat_init (hashcat_ctx_t *hashcat_ctx, void (*event) (const u32, struct h
   hashcat_ctx->cpt_ctx            = (cpt_ctx_t *)             hcmalloc (sizeof (cpt_ctx_t));
   hashcat_ctx->debugfile_ctx      = (debugfile_ctx_t *)       hcmalloc (sizeof (debugfile_ctx_t));
   hashcat_ctx->event_ctx          = (event_ctx_t *)           hcmalloc (sizeof (event_ctx_t));
+
   hashcat_ctx->folder_config      = (folder_config_t *)       hcmalloc (sizeof (folder_config_t));
   hashcat_ctx->generic_ctx        = (generic_ctx_t *)         hccalloc (GENERIC_ROLE_CNT, sizeof (generic_ctx_t));
   hashcat_ctx->hashcat_user       = (hashcat_user_t *)        hcmalloc (sizeof (hashcat_user_t));
@@ -2411,6 +2586,9 @@ int hashcat_init (hashcat_ctx_t *hashcat_ctx, void (*event) (const u32, struct h
   hashcat_ctx->module_ctx         = (module_ctx_t *)          hcmalloc (sizeof (module_ctx_t));
   hashcat_ctx->backend_ctx        = (backend_ctx_t *)         hcmalloc (sizeof (backend_ctx_t));
   hashcat_ctx->outcheck_ctx       = (outcheck_ctx_t *)        hcmalloc (sizeof (outcheck_ctx_t));
+
+  hc_thread_mutex_init (hashcat_ctx->outcheck_ctx->mux_ignore);
+
   hashcat_ctx->outfile_ctx        = (outfile_ctx_t *)         hcmalloc (sizeof (outfile_ctx_t));
   hashcat_ctx->pidfile_ctx        = (pidfile_ctx_t *)         hcmalloc (sizeof (pidfile_ctx_t));
   hashcat_ctx->pubkey_ctx         = (pubkey_ctx_t *)          hcmalloc (sizeof (pubkey_ctx_t));
@@ -2466,6 +2644,9 @@ void hashcat_destroy (hashcat_ctx_t *hashcat_ctx)
   hcfree (hashcat_ctx->mask_reject);
   hcfree (hashcat_ctx->module_ctx);
   hcfree (hashcat_ctx->backend_ctx);
+
+  hc_thread_mutex_delete (hashcat_ctx->outcheck_ctx->mux_ignore);
+
   hcfree (hashcat_ctx->outcheck_ctx);
   hcfree (hashcat_ctx->outfile_ctx);
   hcfree (hashcat_ctx->pidfile_ctx);
@@ -2666,7 +2847,7 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
 
     if (WSAStartup (wVersionRequested, &wsaData) != NO_ERROR)
     {
-      fprintf (stderr, "WSAStartup: %s\n", strerror (errno));
+      event_log_error (hashcat_ctx, "WSAStartup: %s", strerror (errno));
 
       return -1;
     }
@@ -2764,6 +2945,8 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
 
   if (user_options_check_files (hashcat_ctx) == -1) return -1;
 
+  if (restore_stdout_output_init (hashcat_ctx) == -1) return -1;
+
   /**
    * A mask on the command line is parsed before the backend is set up and the hashes are loaded
    */
@@ -2778,7 +2961,11 @@ int hashcat_session_init (hashcat_ctx_t *hashcat_ctx, const char *install_folder
 
   if (bridges_init (hashcat_ctx) == false)
   {
-    event_log_error (hashcat_ctx, "Bridge initialization for hash-mode '%u' failed.", user_options->hash_mode);
+    char hash_mode_buf[16];
+
+    hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+    event_log_error (hashcat_ctx, "Bridge initialization for hash-mode '%s' failed.", hash_mode_buf);
 
     bridges_failed (hashcat_ctx);
 
@@ -3339,6 +3526,8 @@ static int autodetect_hashmodes (hashcat_ctx_t *hashcat_ctx, usage_sort_t *usage
 
 int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
 {
+  if (hashcat_ctx->restore_ctx->print_only == true) return 0;
+
   folder_config_t      *folder_config      = hashcat_ctx->folder_config;
   logfile_ctx_t        *logfile_ctx        = hashcat_ctx->logfile_ctx;
   status_ctx_t         *status_ctx         = hashcat_ctx->status_ctx;
@@ -3525,13 +3714,17 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
 
       for (int i = 0; i < modes_cnt; i++)
       {
+        char hash_mode_buf[16];
+
+        hash_mode_to_string (usage_sort_buf[i].hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
         if (user_options->machine_readable == false)
         {
-          event_log_info (hashcat_ctx, "%7u | %-58s | %s", usage_sort_buf[i].hash_mode, usage_sort_buf[i].hash_name, strhashcategory (usage_sort_buf[i].hash_category));
+          event_log_info (hashcat_ctx, "%7s | %-58s | %s", hash_mode_buf, usage_sort_buf[i].hash_name, strhashcategory (usage_sort_buf[i].hash_category));
         }
         else
         {
-          event_log_info (hashcat_ctx, "%u", usage_sort_buf[i].hash_mode);
+          event_log_info (hashcat_ctx, "%s", hash_mode_buf);
         }
 
         hcfree (usage_sort_buf[i].hash_name);
@@ -3554,6 +3747,10 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
     }
 
     // modes_cnt == 1
+
+    char hash_mode_buf[16];
+
+    hash_mode_to_string (usage_sort_buf[0].hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
 
     if (user_options->identify == false)
     {
@@ -3586,7 +3783,7 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
       }
       else if (user_options->machine_readable == true)
       {
-        event_log_info (hashcat_ctx, "%u", usage_sort_buf[0].hash_mode);
+        event_log_info (hashcat_ctx, "%s", hash_mode_buf);
       }
       else
       {
@@ -3594,13 +3791,13 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
         event_log_info (hashcat_ctx, NULL);
         event_log_info (hashcat_ctx, "      # | Name                                                       | Category");
         event_log_info (hashcat_ctx, "  ======+============================================================+======================================");
-        event_log_info (hashcat_ctx, "%7u | %-58s | %s", usage_sort_buf[0].hash_mode, usage_sort_buf[0].hash_name, strhashcategory (usage_sort_buf[0].hash_category));
+        event_log_info (hashcat_ctx, "%7s | %-58s | %s", hash_mode_buf, usage_sort_buf[0].hash_name, strhashcategory (usage_sort_buf[0].hash_category));
         event_log_info (hashcat_ctx, NULL);
       }
     }
     else
     {
-      event_log_info (hashcat_ctx, "\n%u | %s | %s\n", usage_sort_buf[0].hash_mode, usage_sort_buf[0].hash_name, strhashcategory (usage_sort_buf[0].hash_category));
+      event_log_info (hashcat_ctx, "\n%s | %s | %s\n", hash_mode_buf, usage_sort_buf[0].hash_name, strhashcategory (usage_sort_buf[0].hash_category));
     }
 
     if (user_options->identify == false)
@@ -3669,9 +3866,125 @@ int hashcat_session_execute (hashcat_ctx_t *hashcat_ctx)
 
     if (user_options->speed_only == true) user_options->quiet = true;
 
-    rc_final = outer_loop (hashcat_ctx, 0);
+    if ((user_options->multi_hash_modes_chgd == true) && (user_options->multi_hash_modes_shared == true))
+    {
+      user_options->hash_mode = SHOOTER_MULTI_HASH_SHARED_MODE;
+      user_options->multi_hash_modes_pos = 0;
 
-    if (rc_final == -1) myabort (hashcat_ctx);
+      event_log_info (hashcat_ctx, "Multi-hash shared GPU session: %u compatible modes in one candidate pass.", user_options->multi_hash_modes_cnt);
+      event_log_info (hashcat_ctx, "Shared families: raw MD4/MD5/SHA-1/SHA-2/NTLM, UTF-16LE variants, and common unsalted digest chains.");
+      event_log_info (hashcat_ctx, "Results retain the requested mode tag.");
+      event_log_info (hashcat_ctx, NULL);
+
+      rc_final = outer_loop (hashcat_ctx, 0);
+
+      if (rc_final == -1) myabort (hashcat_ctx);
+    }
+    else if (user_options->multi_hash_modes_chgd == true)
+    {
+      rc_final = 0;
+
+      const u32 first_mode_pos = user_options->multi_hash_modes_pos;
+
+      bool any_cracked   = false;
+      bool any_exhausted = false;
+      bool any_executed  = false;
+
+      int iteration = 0;
+
+      event_log_info (hashcat_ctx, "Multi-hash session: %u modes, processed in command-line order.", user_options->multi_hash_modes_cnt);
+      event_log_info (hashcat_ctx, "Outfile rows and potfile entries are tagged with their hash mode.");
+      event_log_info (hashcat_ctx, NULL);
+
+      for (u32 mode_pos = first_mode_pos; mode_pos < user_options->multi_hash_modes_cnt; mode_pos++)
+      {
+        user_options->multi_hash_modes_pos = mode_pos;
+        user_options->hash_mode = user_options->multi_hash_modes_buf[mode_pos];
+
+        char hash_mode_buf[16];
+
+        hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+        event_log_info (hashcat_ctx, "Multi-hash mode %u/%u: %s", mode_pos + 1, user_options->multi_hash_modes_cnt, hash_mode_buf);
+        event_log_info (hashcat_ctx, NULL);
+
+        if (iteration > 0)
+        {
+          EVENT (EVENT_BRIDGES_INIT_PRE);
+
+          if (bridges_init (hashcat_ctx) == false)
+          {
+            event_log_error (hashcat_ctx, "Bridge initialization for multi-hash mode '%s' failed.", hash_mode_buf);
+
+            rc_final = -1;
+
+            myabort (hashcat_ctx);
+
+            break;
+          }
+
+          EVENT (EVENT_BRIDGES_INIT_POST);
+        }
+
+        const int mode_rc = outer_loop (hashcat_ctx, iteration++);
+
+        if (mode_rc == -1)
+        {
+          rc_final = -1;
+
+          myabort (hashcat_ctx);
+
+          break;
+        }
+
+        if (mode_rc == 0)
+        {
+          any_executed = true;
+
+          if (status_ctx->devices_status == STATUS_CRACKED)   any_cracked   = true;
+          if (status_ctx->devices_status == STATUS_EXHAUSTED) any_exhausted = true;
+        }
+
+        if ((status_ctx->devices_status == STATUS_ABORTED)
+         || (status_ctx->devices_status == STATUS_ABORTED_FINISH)
+         || (status_ctx->devices_status == STATUS_ABORTED_RUNTIME)
+         || (status_ctx->devices_status == STATUS_ABORTED_CHECKPOINT)
+         || (status_ctx->devices_status == STATUS_QUIT)
+         || (status_ctx->devices_status == STATUS_ERROR)) break;
+
+        // Cracked and exhausted normally end hashcat's outermost loop.  In a
+        // multi-mode session they only complete the current parser/kernel;
+        // later requested modes still need to receive the same candidates.
+
+        if ((mode_pos + 1 < user_options->multi_hash_modes_cnt)
+         && ((mode_rc == 1)
+          || (status_ctx->devices_status == STATUS_CRACKED)
+          || (status_ctx->devices_status == STATUS_EXHAUSTED)
+          || (status_ctx->devices_status == STATUS_BYPASS)
+          || (user_options->show == true)
+          || (user_options->left == true)))
+        {
+          status_ctx->run_main_level1 = true;
+        }
+
+        if (status_ctx->run_main_level1 == false) break;
+      }
+
+      if (rc_final != -1)
+      {
+        rc_final = 0;
+
+        if (any_executed == false)     status_ctx->devices_status = STATUS_EXHAUSTED;
+        else if (any_exhausted == true) status_ctx->devices_status = STATUS_EXHAUSTED;
+        else if (any_cracked == true)   status_ctx->devices_status = STATUS_CRACKED;
+      }
+    }
+    else
+    {
+      rc_final = outer_loop (hashcat_ctx, 0);
+
+      if (rc_final == -1) myabort (hashcat_ctx);
+    }
 
     if (user_options->speed_only == true) user_options->quiet = quiet_sav;
   }
@@ -3791,6 +4104,17 @@ int hashcat_session_quit (hashcat_ctx_t *hashcat_ctx)
 
 int hashcat_session_destroy (hashcat_ctx_t *hashcat_ctx)
 {
+  // A 100%-rejected optimized parse returns before outer_loop's common teardown. The direct
+  // process is about to rebuild the complete session, so release the mode and hash allocations
+  // here. Resident workers use their already-exhaustive worker boundary instead.
+
+  if (hashcat_ctx->status_ctx->optimized_kernel_parse_all_failed == true)
+  {
+    bridges_destroy   (hashcat_ctx);
+    hashconfig_destroy (hashcat_ctx);
+    hashes_destroy     (hashcat_ctx);
+  }
+
   #ifdef WITH_BRAIN
   #if defined (_WIN)
   user_options_t *user_options = hashcat_ctx->user_options;
@@ -3868,6 +4192,10 @@ int hashcat_get_status (hashcat_ctx_t *hashcat_ctx, hashcat_status_t *hashcat_st
   hashcat_status->guess_base_count            = status_get_guess_base_count           (hashcat_ctx);
   hashcat_status->guess_base_percent          = status_get_guess_base_percent         (hashcat_ctx);
   hashcat_status->guess_mod                   = status_get_guess_mod                  (hashcat_ctx);
+  hashcat_status->guess_mod2                  = status_get_guess_mod2                 (hashcat_ctx);
+  hashcat_status->guess_mod3                  = status_get_guess_mod3                 (hashcat_ctx);
+  hashcat_status->guess_mod4                  = status_get_guess_mod4                 (hashcat_ctx);
+  hashcat_status->guess_mod5                  = status_get_guess_mod5                 (hashcat_ctx);
   hashcat_status->guess_mod_q                 = status_get_guess_mod_q                (hashcat_ctx);
   hashcat_status->guess_mod_offset            = status_get_guess_mod_offset           (hashcat_ctx);
   hashcat_status->guess_mod_count             = status_get_guess_mod_count            (hashcat_ctx);

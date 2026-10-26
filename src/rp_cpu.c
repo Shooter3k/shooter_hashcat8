@@ -1205,21 +1205,29 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
 
   if (rule_len < 1) return (RULE_RC_REJECT_ERROR);
 
-  // rule_new below is a fixed buffer and the loop that fills it grows with rule_len, so a rule
-  // longer than that has to be refused before it is copied rather than after. A rule file is read a
-  // line at a time into a HCBUFSIZ_LARGE buffer and the length is not capped anywhere between there
-  // and here. Nothing usable is refused by this. A rule is held as at most 31 operations, which no
-  // rule anywhere near this long can reach, and RP_RULE_SIZE is already the size hashcat gives a
-  // rule buffer elsewhere.
-
-  if (rule_len > RP_RULE_SIZE) return (RULE_RC_SYNTAX_ERROR);
-
   int out_len = in_len;
   int mem_len = 0;
 
   memcpy (out, in, out_len);
 
-  char rule_new[RP_RULE_SIZE];
+  // Rule files normally contain millions of short rules. Allocating and
+  // freeing one heap buffer per line makes loading those files needlessly
+  // expensive, especially when several parser threads run at once. Keep the
+  // common case on the stack and retain the original heap fallback for an
+  // unusually long rule.
+
+  char rule_new_stack[RP_RULE_SIZE];
+
+  char *rule_new = rule_new_stack;
+
+  if ((size_t) rule_len > sizeof (rule_new_stack))
+  {
+    rule_new = (char *) hcmalloc (rule_len);
+
+    if (rule_new == NULL) return (RULE_RC_REJECT_ERROR);
+  }
+
+  #define HCFREE_AND_RETURN(x) { if (rule_new != rule_new_stack) hcfree (rule_new); return (x); }
 
   int rule_len_new = 0;
 
@@ -1334,17 +1342,16 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
       case RULE_OP_MANGLE_APPEND:
         NEXT_RULEPOS (rule_pos);
         {
-          // the same expansion cpu_rule_to_kernel_rule () compiles, so this reference and the
-          // device run the identical sequence of byte operations
+          const u32 utf8_len = rule_utf8_char_len ((const u8 *) rule_new, rule_len_new, rule_pos);
 
           const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
           for (u32 i = 0; i < mb; i++)
           {
-            out_len = mangle_append (out, out_len, rule_new[rule_pos + i]);
+            out_len = mangle_append (out, out_len, rule_new[rule_pos + j]);
           }
 
-          rule_pos += mb - 1;
+          rule_pos += utf8_len - 1;
         }
         break;
 
@@ -1353,14 +1360,12 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         {
           const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
-          // backwards, so the character comes out forwards
-
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = utf8_len; j > 0; j--)
           {
-            out_len = mangle_prepend (out, out_len, rule_new[rule_pos + mb - 1 - i]);
+            out_len = mangle_prepend (out, out_len, rule_new[rule_pos + j - 1]);
           }
 
-          rule_pos += mb - 1;
+          rule_pos += utf8_len - 1;
         }
         break;
 
@@ -1452,12 +1457,12 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         {
           const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = utf8_len; j > 0; j--)
           {
-            out_len = mangle_insert (out, out_len, upos + (int) i, rule_new[rule_pos + i]);
+            out_len = mangle_insert (out, out_len, upos, rule_new[rule_pos + j - 1]);
           }
 
-          rule_pos += mb - 1;
+          rule_pos += utf8_len - 1;
         }
         break;
 
@@ -1468,12 +1473,12 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         {
           const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            out_len = mangle_insert_every (out, out_len, upos + (int) i, rule_new[rule_pos + i]);
+            out_len = mangle_insert_every (out, out_len, upos + j, rule_new[rule_pos + j]);
           }
 
-          rule_pos += mb - 1;
+          rule_pos += utf8_len - 1;
         }
         break;
 
@@ -1484,12 +1489,12 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
         {
           const u32 mb = rule_utf8_len (rule_new, rule_len_new, rule_pos);
 
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            out_len = mangle_overstrike (out, out_len, upos + (int) i, rule_new[rule_pos + i]);
+            out_len = mangle_overstrike (out, out_len, upos + j, rule_new[rule_pos + j]);
           }
 
-          rule_pos += mb - 1;
+          rule_pos += utf8_len - 1;
         }
         break;
 
@@ -1669,12 +1674,12 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
 
       case RULE_OP_REJECT_CONTAIN:
         NEXT_RULEPOS (rule_pos);
-        if (reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) return (RULE_RC_REJECT_ERROR);
+        if (reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) HCFREE_AND_RETURN (RULE_RC_REJECT_ERROR);
         break;
 
       case RULE_OP_REJECT_NOT_CONTAIN:
         NEXT_RULEPOS (rule_pos);
-        if (!reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) return (RULE_RC_REJECT_ERROR);
+        if (!reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) HCFREE_AND_RETURN (RULE_RC_REJECT_ERROR);
         break;
 
       case RULE_OP_REJECT_EQUAL_FIRST:
@@ -1806,7 +1811,7 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
             switch (rule_new[rule_pos])
             {
               case '?':
-                if (reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) return (RULE_RC_REJECT_ERROR);
+                if (reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) HCFREE_AND_RETURN (RULE_RC_REJECT_ERROR);
                 break;
 
               case 'l':
@@ -1832,7 +1837,7 @@ int _old_apply_rule (const char *rule, int rule_len, char in[RP_PASSWORD_SIZE], 
             switch (rule_new[rule_pos])
             {
               case '?':
-                if (!reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) return (RULE_RC_REJECT_ERROR);
+                if (!reject_contain (out, out_len, rule_new[rule_pos], &pos_mem)) HCFREE_AND_RETURN (RULE_RC_REJECT_ERROR);
                 break;
 
               case 'l':

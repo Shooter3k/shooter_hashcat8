@@ -44,7 +44,6 @@ Recovered........: 1/1 (100.00%) Digests (total), 1/1 (100.00%) Digests (new)
 Progress.........: [Protected]
 Rejected.........: [Protected]
 Restore.Point....: [Protected]
-Restore.Sub.#02..: [Protected]
 Candidates.#02...: [Protected]
 ```
 
@@ -55,6 +54,10 @@ Candidate previews are hidden because the correct password would otherwise appea
 The position is hidden because the exact offset from a long-running job provides a useful restart point. An operator could rerun the attack without encryption and skip directly to the relevant part of the keyspace. For the same reason, a protected run writes __no restore file__.
 
 Speed and estimated time remain visible. The operator can already approximate progress from the elapsed time and speed, while the exact offset is more valuable to an unprotected restart. Retaining the ETA also makes a multi-day job practical to supervise.
+
+Per-device `Restore.Sub` rows are hidden by default. If the operator adds
+`--status-restore-sub`, a protected run prints them as `[Protected]` rather
+than exposing their internal positions.
 
 The outfile has the answer in it, but not in a form you can read:
 

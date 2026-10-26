@@ -28,6 +28,7 @@ HC_API __attribute__ ((format (__MINGW_PRINTF_FORMAT, 2, 3))) size_t event_log_i
 HC_API __attribute__ ((format (__MINGW_PRINTF_FORMAT, 2, 3))) size_t event_log_warning    (hashcat_ctx_t *hashcat_ctx, const char *fmt, ...);
 HC_API __attribute__ ((format (__MINGW_PRINTF_FORMAT, 2, 3))) size_t event_log_error      (hashcat_ctx_t *hashcat_ctx, const char *fmt, ...);
 
+HC_API void event_error_report_init (hashcat_ctx_t *hashcat_ctx, const char *version_tag, const int argc, char **argv);
 u64  event_log_count        (const hashcat_ctx_t *hashcat_ctx);
 bool event_log_last_blank   (const hashcat_ctx_t *hashcat_ctx);
 

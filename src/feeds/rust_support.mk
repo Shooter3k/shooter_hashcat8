@@ -27,12 +27,14 @@ endif
 ifeq ($(MAINTAINER_MODE),0)
 RUST_TARGET_CPU := $(if $(MCPU),$(MCPU),native)
 
+ifeq ($(MAINTAINER_MODE),0)
 ifeq ($(PLUGIN_PLATFORM_so),NATIVE)
 RUSTFLAGS_SO    += -C target-cpu=$(RUST_TARGET_CPU)
 endif
 
 ifeq ($(PLUGIN_PLATFORM_dll),NATIVE)
 RUSTFLAGS_DLL   += -C target-cpu=$(RUST_TARGET_CPU)
+endif
 endif
 endif
 
@@ -51,10 +53,9 @@ feeds/rust_%.so: $(RUST_SCAN_DIR)/%/Cargo.toml
 	MAKEFLAGS= FEEDS_INTERFACE_VERSION_CURRENT="$(FEEDS_INTERFACE_VERSION)" RUSTFLAGS="$(RUSTFLAGS_SO)" $(RUST_CARGO) build --quiet $(RUST_MODE_FLAG) --target-dir Rust/feeds/$*/target --manifest-path $<
 	cp Rust/feeds/$*/target/$(RUST_BUILD_MODE)/lib$*.$(RUST_LIB_EXT) $@
 ifeq ($(RUSTUP_PRESENT),true)
-feeds/rust_%.dll: $(RUST_SCAN_DIR)/%/Cargo.toml
-	$(RUST_RUSTUP) --quiet target add x86_64-pc-windows-gnu
+feeds/rust_%.dll: $(RUST_SCAN_DIR)/%/Cargo.toml FORCE | rust-windows-target
 	MAKEFLAGS= FEEDS_INTERFACE_VERSION_CURRENT="$(FEEDS_INTERFACE_VERSION)" RUSTFLAGS="$(RUSTFLAGS_DLL)" $(RUST_CARGO) build --quiet $(RUST_MODE_FLAG) --target-dir Rust/feeds/$*/target --manifest-path $< --target x86_64-pc-windows-gnu
-	cp Rust/feeds/$*/target/x86_64-pc-windows-gnu/$(RUST_BUILD_MODE)/$*.dll $@
+	@cmp -s Rust/feeds/$*/target/x86_64-pc-windows-gnu/$(RUST_BUILD_MODE)/$*.dll $@ 2>/dev/null || cp Rust/feeds/$*/target/x86_64-pc-windows-gnu/$(RUST_BUILD_MODE)/$*.dll $@
 else
 feeds/rust_%.dll: $(RUST_SCAN_DIR)/%/Cargo.toml
 	$(call RUST_SKIP_WARNING,generic attack-mode 8 plugin,rustup not found)
@@ -79,4 +80,3 @@ $(foreach D,$(patsubst %/Cargo.toml,%,$(FEEDS_RUST_SRC)),$(eval feeds/rust_$(not
 
 $(foreach P,$(PLUGIN_PLATFORMS),$(eval feeds$(PHONY_SUFFIX_$(P)): \
   $(patsubst $(RUST_SCAN_DIR)/%/Cargo.toml,feeds/rust_%.$(PLUGIN_SUFFIX_$(P)),$(FEEDS_RUST_SRC))))
-

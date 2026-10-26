@@ -70,8 +70,8 @@ done
 
 WORK="$(mktemp -d ./package_test.XXXXXX)"
 
-TMP_ON_DISK="$(mktemp)"
-TMP_LOADED="$(mktemp)"
+TMP_ON_DISK="$WORK/modules.on-disk"
+TMP_LOADED="$WORK/modules.loaded"
 
 # one trap, because a second one replaces the first rather than adding to it, and the scratch
 # directory this makes inside the package under test is then left behind on every run

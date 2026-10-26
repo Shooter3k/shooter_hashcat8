@@ -28,6 +28,7 @@ static const char *const  ST_0003 = "Running";
 static const char *const  ST_0004 = "Paused";
 static const char *const  ST_0005 = "Exhausted";
 static const char *const  ST_0006 = "Cracked";
+static const char *const  ST_0006_OUTCHECK = "cracked from outfile-check-dir";
 static const char *const  ST_0007 = "Aborted";
 static const char *const  ST_0008 = "Quit";
 static const char *const  ST_0009 = "Bypass";
@@ -67,7 +68,7 @@ static const double ETA_SEC_BIG_BANG = 432339120000000000.0;
 
 static const time_t ETA_SEC_UNMEASURABLE = (sizeof (time_t) >= 8) ? (time_t) 432339120000000000 : (time_t) INT32_MAX;
 
-static char *status_get_rules_file (const hashcat_ctx_t *hashcat_ctx)
+char *status_get_rules_file (const hashcat_ctx_t *hashcat_ctx)
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
 
@@ -368,7 +369,9 @@ int status_get_brain_attack (const hashcat_ctx_t *hashcat_ctx)
 
 const char *status_get_status_string (const hashcat_ctx_t *hashcat_ctx)
 {
-  const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+  const hashes_t       *hashes       = hashcat_ctx->hashes;
+  const outcheck_ctx_t *outcheck_ctx = hashcat_ctx->outcheck_ctx;
+  const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
 
   const int devices_status = status_ctx->devices_status;
 
@@ -405,7 +408,12 @@ const char *status_get_status_string (const hashcat_ctx_t *hashcat_ctx)
     case STATUS_RUNNING:            return ST_0003;
     case STATUS_PAUSED:             return ST_0004;
     case STATUS_EXHAUSTED:          return ST_0005;
-    case STATUS_CRACKED:            return ST_0006;
+    case STATUS_CRACKED:
+      if ((outcheck_ctx->digests_done > 0)
+       && (outcheck_ctx->digests_done == hashes->digests_done)
+       && (hashes->digests_done_new == 0)) return ST_0006_OUTCHECK;
+
+      return ST_0006;
     case STATUS_ABORTED:            return ST_0007;
     case STATUS_QUIT:               return ST_0008;
     case STATUS_BYPASS:             return ST_0009;
@@ -529,7 +537,9 @@ int status_get_guess_mode (const hashcat_ctx_t *hashcat_ctx)
   // falling through every branch below to GUESS_MODE_NONE, so a pcfg run printed no Guess.Base line at
   // all and the status screen did not say what was generating the candidates.
 
-  if ((user_options_extra->base_source == BASE_SOURCE_FEED) && ((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) || (user_options_extra->attack_kern == ATTACK_KERN_PCFG)))
+  if ((user_options_extra->base_source == BASE_SOURCE_FEED)
+   && (((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) && (user_options_extra->whole_candidate_rules == false))
+    || (user_options_extra->attack_kern == ATTACK_KERN_PCFG)))
   {
     if (has_rule_file == true)
     {
@@ -556,6 +566,22 @@ int status_get_guess_mode (const hashcat_ctx_t *hashcat_ctx)
       return GUESS_MODE_STRAIGHT_STDIN_RULES_GEN;
     }
     return GUESS_MODE_STRAIGHT_STDIN;
+  }
+
+  if (user_options->attack_mode == ATTACK_MODE_COMBI)
+  {
+    if (hashcat_ctx->combinator_ctx->dicts_cnt > 2) return GUESS_MODE_COMBINATOR_MULTI;
+
+    if (hashcat_ctx->combinator_ctx->combs_mode == COMBINATOR_MODE_BASE_LEFT)
+    {
+      return GUESS_MODE_COMBINATOR_BASE_LEFT;
+    }
+    return GUESS_MODE_COMBINATOR_BASE_RIGHT;
+  }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    return GUESS_MODE_MULTI_HYBRID;
   }
 
   if (user_options->attack_mode == ATTACK_MODE_BF)
@@ -778,6 +804,32 @@ char *status_get_guess_base (const hashcat_ctx_t *hashcat_ctx)
     return status_get_guess_mask (hashcat_ctx);
   }
 
+  // Shooter's unaliased multi-file and whole-candidate-rule combinator paths own their input names.
+  // Resolve those dictionaries before consulting the generic feed display.
+
+  if (user_options->attack_mode == ATTACK_MODE_COMBI)
+  {
+    const combinator_ctx_t *combinator_ctx = hashcat_ctx->combinator_ctx;
+
+    if (combinator_ctx->dicts_cnt > 2) return strdup (combinator_ctx->dicts[0]);
+
+    if (combinator_ctx->combs_mode == COMBINATOR_MODE_BASE_LEFT)
+    {
+      return strdup (combinator_ctx->dict1);
+    }
+
+    return strdup (combinator_ctx->dict2);
+  }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+    if (mask_ctx->attack13_stages_cnt == 0) return strdup ("ordered pipeline");
+
+    return strdup (mask_ctx->attack13_stages[0].source);
+  }
+
   if (user_options_extra->base_source == BASE_SOURCE_FEED)
   {
     return status_get_guess_feed (hashcat_ctx);
@@ -818,6 +870,8 @@ int status_get_guess_base_offset (const hashcat_ctx_t *hashcat_ctx)
 
     return mask_ctx->masks_pos + 1;
   }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID) return 1;
 
   if (user_options_extra->base_source == BASE_SOURCE_FEED)
   {
@@ -875,6 +929,8 @@ int status_get_guess_base_count (const hashcat_ctx_t *hashcat_ctx)
 
     return mask_ctx->masks_cnt;
   }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID) return 1;
 
   if (user_options_extra->base_source == BASE_SOURCE_FEED)
   {
@@ -956,6 +1012,28 @@ char *status_get_guess_mod (const hashcat_ctx_t *hashcat_ctx)
     return status_get_rules_file (hashcat_ctx);
   }
 
+  if (user_options->attack_mode == ATTACK_MODE_COMBI)
+  {
+    const combinator_ctx_t *combinator_ctx = hashcat_ctx->combinator_ctx;
+
+    if (combinator_ctx->dicts_cnt > 2) return strdup (combinator_ctx->dicts[combinator_ctx->dicts_cnt - 1]);
+
+    if (combinator_ctx->combs_mode == COMBINATOR_MODE_BASE_LEFT)
+    {
+      return strdup (combinator_ctx->dict2);
+    }
+    return strdup (combinator_ctx->dict1);
+  }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+    if (mask_ctx->attack13_stages_cnt == 0) return strdup ("ordered pipeline");
+
+    return strdup (mask_ctx->attack13_stages[mask_ctx->attack13_stages_cnt - 1].source);
+  }
+
   if (user_options->attack_mode == ATTACK_MODE_BF)
   {
 
@@ -988,6 +1066,34 @@ char *status_get_guess_mod (const hashcat_ctx_t *hashcat_ctx)
   return NULL;
 }
 
+char *status_get_guess_mod2 (const hashcat_ctx_t *hashcat_ctx)
+{
+  (void) hashcat_ctx;
+
+  return NULL;
+}
+
+char *status_get_guess_mod3 (const hashcat_ctx_t *hashcat_ctx)
+{
+  (void) hashcat_ctx;
+
+  return NULL;
+}
+
+char *status_get_guess_mod4 (const hashcat_ctx_t *hashcat_ctx)
+{
+  (void) hashcat_ctx;
+
+  return NULL;
+}
+
+char *status_get_guess_mod5 (const hashcat_ctx_t *hashcat_ctx)
+{
+  (void) hashcat_ctx;
+
+  return NULL;
+}
+
 int status_get_guess_mod_offset (const hashcat_ctx_t *hashcat_ctx)
 {
   const user_options_t       *user_options       = hashcat_ctx->user_options;
@@ -1001,6 +1107,13 @@ int status_get_guess_mod_offset (const hashcat_ctx_t *hashcat_ctx)
   if (user_options->attack_mode == ATTACK_MODE_BF)
   {
     return 1;
+  }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+    return mask_ctx->masks_pos + 1;
   }
 
   if (user_options->attack_mode == ATTACK_MODE_HYBRID)
@@ -1038,6 +1151,13 @@ int status_get_guess_mod_count (const hashcat_ctx_t *hashcat_ctx)
   if (user_options->attack_mode == ATTACK_MODE_BF)
   {
     return 1;
+  }
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    const mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+    return mask_ctx->masks_cnt;
   }
 
   if (user_options->attack_mode == ATTACK_MODE_HYBRID)
@@ -1131,7 +1251,8 @@ int status_get_guess_mask_length (const hashcat_ctx_t *hashcat_ctx)
   // mp_get_length counts every ?x pair as one character, but ?w and ?q are positions rather than
   // charsets and contribute nothing to the mask. css_cnt is what the mask actually produces.
 
-  if (user_options->attack_mode == ATTACK_MODE_HYBRID) return (int) mask_ctx->css_cnt;
+  if ((user_options->attack_mode == ATTACK_MODE_HYBRID)
+   || (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)) return (int) mask_ctx->css_cnt;
 
   return mp_get_length (mask_ctx->mask, hashconfig->opts_type);
 }
@@ -1850,7 +1971,11 @@ time_t status_get_sec_etc (const hashcat_ctx_t *hashcat_ctx)
 
   const bool stdin_count = ((user_options_extra->wordlist_mode == WL_MODE_STDIN) && (user_options->stdin_count_chgd == true) && (status_ctx->devices_status != STATUS_EXHAUSTED));
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC) || (stdin_count == true))
+  if ((user_options_extra->wordlist_mode == WL_MODE_MASK)
+   || (user_options_extra->wordlist_mode == WL_MODE_GENERIC)
+   || (stdin_count == true)
+   || ((user_options->attack_mode == ATTACK_MODE_COMBI) && (hashcat_ctx->combinator_ctx->dicts_cnt > 2))
+   || (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID))
   {
     if (status_ctx->devices_status != STATUS_CRACKED)
     {
@@ -2170,7 +2295,9 @@ char *status_get_time_estimated_relative_queue (const hashcat_ctx_t *hashcat_ctx
 
 u128 status_get_restore_point (const hashcat_ctx_t *hashcat_ctx)
 {
+  const mask_ctx_t   *mask_ctx   = hashcat_ctx->mask_ctx;
   const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   const u128 restore_point = status_ctx->words_cur;
 
@@ -2179,11 +2306,11 @@ u128 status_get_restore_point (const hashcat_ctx_t *hashcat_ctx)
 
 u128 status_get_restore_total (const hashcat_ctx_t *hashcat_ctx)
 {
-  const status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
+  const mask_ctx_t   *mask_ctx   = hashcat_ctx->mask_ctx;
+  const status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  // A pipe's words_base is the unknown keyspace. The hint counts the same base words the restore
-  // point does, so under --stdin-count it is the total.
+  u64 restore_total = (status_get_stdin_count_end (hashcat_ctx) > 0) ? user_options->stdin_count : status_ctx->words_base;
 
   const u128 restore_total = (status_get_stdin_count_end (hashcat_ctx) > 0) ? user_options->stdin_count : status_ctx->words_base;
 
@@ -2670,7 +2797,7 @@ double status_get_cpt_avg_min (const hashcat_ctx_t *hashcat_ctx)
 
   double cpt_avg_min = 0;
 
-  if (min_real > 1)
+  if (min_real > 0)
   {
     cpt_avg_min = (double) cpt_ctx->cpt_total / min_real;
   }
@@ -4367,7 +4494,13 @@ int status_ctx_init (hashcat_ctx_t *hashcat_ctx)
 {
   status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
 
+  status_ctx->optimized_kernel_parse_all_failed = false;
+
   status_ctx->devices_status = STATUS_INIT;
+  status_ctx->runtime_status = STATUS_RUNNING;
+  status_ctx->runtime_lower_enabled = false;
+  status_ctx->msec_runtime_lowered = 0;
+  status_ctx->runtime_lower_percent = 0;
 
   status_clear_rc_error (hashcat_ctx);
 
@@ -4383,6 +4516,9 @@ int status_ctx_init (hashcat_ctx_t *hashcat_ctx)
   status_ctx->checkpoint_shutdown = false;
   status_ctx->checkpoint_taken    = false;
   status_ctx->finish_shutdown     = false;
+
+  status_ctx->checkpoint_threads_active  = 0;
+  status_ctx->checkpoint_threads_waiting = 0;
 
   status_ctx->hashcat_status_final = (hashcat_status_t *) hcmalloc (sizeof (hashcat_status_t));
 
@@ -4448,6 +4584,10 @@ void status_status_destroy (hashcat_ctx_t *hashcat_ctx, hashcat_status_t *hashca
   hcfree (hashcat_status->speed_sec_all);
   hcfree (hashcat_status->guess_base);
   hcfree (hashcat_status->guess_mod);
+  hcfree (hashcat_status->guess_mod2);
+  hcfree (hashcat_status->guess_mod3);
+  hcfree (hashcat_status->guess_mod4);
+  hcfree (hashcat_status->guess_mod5);
   hcfree (hashcat_status->guess_mod_q);
   hcfree (hashcat_status->guess_charset);
   hcfree (hashcat_status->cpt);

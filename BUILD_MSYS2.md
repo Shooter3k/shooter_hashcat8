@@ -23,8 +23,13 @@ Tested on Windows 11 23H2 x64
 
      ```sh
      export _GW="mingw-w64-x86_64"
-     pacman -S --needed git make gcc python3 $_GW-clang $_GW-rustup $_GW-toolchain $_GW-llvm $_GW-lld
+     pacman -S --needed git make gcc libiconv-devel python3 \
+       $_GW-clang $_GW-rustup $_GW-toolchain $_GW-llvm $_GW-lld $_GW-openssl
      ```
+
+   `$_GW-openssl` supplies the OpenSSL 3 headers and static crypto library
+   required by the mdxfind bridge. The resulting bridge does not require a
+   separate OpenSSL DLL at runtime.
 
 5. **Ensure MinGW toolchain is first on PATH for this session:**
 
@@ -40,11 +45,11 @@ Tested on Windows 11 23H2 x64
 
 ## Build
 
-1. **Fetch the latest hashcat source code from GitHub:**
+1. **Fetch the latest shooter_hashcat source code from GitHub:**
 
    ```sh
-   git clone https://github.com/hashcat/hashcat.git ~/hashcat
-   cd $_
+   git clone https://github.com/Shooter3k/shooter_hashcat.git
+   cd shooter_hashcat
    ```
 
 2. **Compile:**
@@ -73,15 +78,18 @@ Tested on Windows 11 23H2 x64
 
 ### Running outside the MSYS2 shell (portable setup)
 
-Copy the dependent DLLs next to `hashcat.exe`. The common one is:
+Hashcat 8.0.0 loads encoding and compression libraries on demand. Keep
+`/mingw64/bin` on `PATH`, or package the dependencies reported below beside
+the executable. For example, encoding conversion can use:
 
-* `msys-2.0.dll`
+* `libiconv-2.dll`
 
-(it can be found in `msys64/usr/bin`)
+(this can be found in `msys64/mingw64/bin`)
 
-`--encoding-from` and `--encoding-to` need `msys-iconv-2.dll` from the same folder. hashcat opens it
-at runtime and only when one of those two options asks for a conversion, so every other run works
-without it.
+An MSYS-runtime build instead needs `msys-2.0.dll` and can use
+`msys-iconv-2.dll` from `msys64/usr/bin`. Encoding libraries are only needed
+when an encoding conversion is requested; use the dependency checks below
+for the toolchain actually selected.
 
 To verify which dependencies are missing:
 

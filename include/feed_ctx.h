@@ -64,6 +64,10 @@ int  generic_association_in_sync   (hashcat_ctx_t *hashcat_ctx, const generic_ct
 
 int  generic_ctx_base_round  (hashcat_ctx_t *hashcat_ctx, const char *path);
 void generic_ctx_base_close  (hashcat_ctx_t *hashcat_ctx);
+void generic_ctx_base_round_close (hashcat_ctx_t *hashcat_ctx);
+bool generic_ctx_wordlists_active (const hashcat_ctx_t *hashcat_ctx);
+void generic_ctx_wordlists_destroy (hashcat_ctx_t *hashcat_ctx);
+int generic_wordlist_keyspace (hashcat_ctx_t *hashcat_ctx, const char *path, u64 *keyspace);
 int  generic_ctx_base_discard (hashcat_ctx_t *hashcat_ctx, const int device_id, const u64 count);
 
 int  generic_ctx_word_index  (hashcat_ctx_t *hashcat_ctx, const generic_role_t role, const u8 *cand, const u32 cand_len, u64 *out_index, u64 *out_more, u64 *out_words);

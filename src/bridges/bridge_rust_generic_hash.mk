@@ -50,12 +50,14 @@ endif
 ifeq ($(MAINTAINER_MODE),0)
 RUST_TARGET_CPU := $(if $(MCPU),$(MCPU),native)
 
+ifeq ($(MAINTAINER_MODE),0)
 ifeq ($(PLUGIN_PLATFORM_so),NATIVE)
 RUSTFLAGS_SO    += -C target-cpu=$(RUST_TARGET_CPU)
 endif
 
 ifeq ($(PLUGIN_PLATFORM_dll),NATIVE)
 RUSTFLAGS_DLL   += -C target-cpu=$(RUST_TARGET_CPU)
+endif
 endif
 endif
 
@@ -69,8 +71,12 @@ $(RUST_SUBS_DIR)/%.so: $(RUST_SCAN_DIR)/%/Cargo.toml
 	MAKEFLAGS= RUSTFLAGS="$(RUSTFLAGS_SO)" $(RUST_CARGO) build --quiet $(RUST_MODE_FLAG) --target-dir Rust/bridges/$*/target --manifest-path $<
 	cp Rust/bridges/$*/target/$(RUST_BUILD_MODE)/lib$*.$(RUST_LIB_EXT) $@
 ifeq ($(RUSTUP_PRESENT),true)
-$(RUST_SUBS_DIR)/%.dll: $(RUST_SCAN_DIR)/%/Cargo.toml
+.PHONY: rust-windows-target
+rust-windows-target:
+	$(RUST_RUSTUP) --quiet component add rust-src
 	$(RUST_RUSTUP) --quiet target add x86_64-pc-windows-gnu
+
+$(RUST_SUBS_DIR)/%.dll: $(RUST_SCAN_DIR)/%/Cargo.toml | rust-windows-target
 	MAKEFLAGS= RUSTFLAGS="$(RUSTFLAGS_DLL)" $(RUST_CARGO) build --quiet $(RUST_MODE_FLAG) --target-dir Rust/bridges/$*/target --manifest-path $< --target x86_64-pc-windows-gnu
 	cp Rust/bridges/$*/target/x86_64-pc-windows-gnu/$(RUST_BUILD_MODE)/$*.dll $@
 else

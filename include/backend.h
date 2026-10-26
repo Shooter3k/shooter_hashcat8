@@ -69,7 +69,7 @@ void backend_ctx_devices_kernel_loops       (hashcat_ctx_t *hashcat_ctx);
 
 u64  backend_pcfg_pool_budget               (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, u64 *part_max);
 
-void backend_session_context_reset          (hashcat_ctx_t *hashcat_ctx);
+int backend_session_context_reset           (hashcat_ctx_t *hashcat_ctx);
 int  backend_session_begin                  (hashcat_ctx_t *hashcat_ctx);
 void backend_session_pin_cells              (hashcat_ctx_t *hashcat_ctx);
 void backend_session_destroy                (hashcat_ctx_t *hashcat_ctx);
@@ -95,6 +95,8 @@ void pipe_enable                            (const bool enabled, const bool json
 void pipe_mark                              (hc_timer_t *timer);
 void pipe_acc                               (hc_device_param_t *device_param, const pipe_slot_t slot, hc_timer_t *timer);
 void pipe_launch_done                       (hc_device_param_t *device_param, const u64 cands);
+void pipe_profile_configure                 (const bool enabled, const bool json);
+void pipe_profile_report                    (hashcat_ctx_t *hashcat_ctx, const u64 peak_memory_bytes);
 
 int gidd_to_pw_t                            (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 gidd, pw_t *pw);
 int gidd_to_pw_t_host                       (const hc_device_param_t *device_param, const u64 gidd, pw_t *pw);

@@ -13,6 +13,7 @@
 #include "modules.h"
 #include "dynloader.h"
 #include "interface.h"
+#include "mdxfind_modes.h"
 #include "hlfmt.h"
 #include "recipe.h"
 #include "module_options.h"
@@ -27,6 +28,18 @@
 
 int module_filename (const folder_config_t *folder_config, const int hash_mode, char *out_buf, const size_t out_size)
 {
+  // mdxfind-compatible modes use their public eN name on disk.
+  if (MDXFIND_HASH_MODE_IS_NAMED (hash_mode))
+  {
+    const int mdxfind_id = MDXFIND_HASH_MODE_TO_ID (hash_mode);
+
+    #if defined (_WIN) || defined (__CYGWIN__)
+    return snprintf (out_buf, out_size, "%s/modules/module_e%d.dll", folder_config->shared_dir, mdxfind_id);
+    #else
+    return snprintf (out_buf, out_size, "%s/modules/module_e%d.so", folder_config->shared_dir, mdxfind_id);
+    #endif
+  }
+
   // native compiled
   #if defined (_WIN) || defined (__CYGWIN__)
   return snprintf (out_buf, out_size, "%s/modules/module_%05d.dll", folder_config->plugins_dir, hash_mode);
@@ -329,6 +342,10 @@ int hashconfig_init (hashcat_ctx_t *hashcat_ctx)
   const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
+  char hash_mode_buf[16];
+
+  hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
   // set some boring defaults
 
   hashconfig->benchmark_mask          = default_benchmark_mask          (hashconfig, user_options, user_options_extra);
@@ -378,14 +395,14 @@ int hashconfig_init (hashcat_ctx_t *hashcat_ctx)
 
   if (module_ctx->module_context_size != MODULE_CONTEXT_SIZE_CURRENT)
   {
-    event_log_error (hashcat_ctx, "Module context size in 'module_init()' for hash-mode '%d' is invalid. Is this module based on an old template?", user_options->hash_mode);
+    event_log_error (hashcat_ctx, "Module context size in 'module_init()' for hash-mode '%s' is invalid. Is this module based on an old template?", hash_mode_buf);
 
     return -1;
   }
 
   if (module_ctx->module_interface_version < MODULE_INTERFACE_VERSION_MINIMUM)
   {
-    event_log_error (hashcat_ctx, "Interface version in module context in 'module_init()' for hash-mode '%d' is outdated. Please recompile.", user_options->hash_mode);
+    event_log_error (hashcat_ctx, "Interface version in module context in 'module_init()' for hash-mode '%s' is outdated. Please recompile.", hash_mode_buf);
 
     return -1;
   }

@@ -19,6 +19,8 @@ u32 outfile_format_parse (const char *format_string);
 
 int  outfile_init           (hashcat_ctx_t *hashcat_ctx);
 void outfile_destroy        (hashcat_ctx_t *hashcat_ctx);
+int  outfile_test_write     (hashcat_ctx_t *hashcat_ctx);
+int  outfile_open_file      (hashcat_ctx_t *hashcat_ctx, HCFILE *fp);
 void outfile_batch_begin   (hashcat_ctx_t *hashcat_ctx);
 int  outfile_batch_end     (hashcat_ctx_t *hashcat_ctx);
 int  outfile_write_open     (hashcat_ctx_t *hashcat_ctx);

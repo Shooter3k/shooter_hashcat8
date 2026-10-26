@@ -1,0 +1,111 @@
+name: Windows complete release
+
+on:
+  push:
+    tags:
+      - 'v*-shooter.*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+  artifact-metadata: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out the release source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build and package the complete Windows distribution
+        shell: pwsh
+        run: |
+          $ExpectedVersion = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { '' }
+          .\package-windows.ps1 -BuildAction Rebuild -OutputDirectory dist -ExpectedVersion $ExpectedVersion
+
+      - name: Resolve the release files
+        id: release_files
+        shell: pwsh
+        run: |
+          $Archives = @(Get-ChildItem -LiteralPath dist -Filter '*.7z' -File -ErrorAction Stop)
+          $Sboms = @(Get-ChildItem -LiteralPath dist -Filter '*.spdx.json' -File -ErrorAction Stop)
+
+          if ($Archives.Count -ne 1) {
+            throw "Expected one release archive, found $($Archives.Count)."
+          }
+
+          if ($Sboms.Count -ne 1) {
+            throw "Expected one release SBOM, found $($Sboms.Count)."
+          }
+
+          "archive=$($Archives[0].FullName)" >> $env:GITHUB_OUTPUT
+          "sbom=$($Sboms[0].FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shooter_hashcat-windows-x64-complete
+          path: ${{ steps.release_files.outputs.archive }}
+          if-no-files-found: error
+
+      - name: Attest release provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.release_files.outputs.archive }}
+
+      - name: Attest release SBOM
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ steps.release_files.outputs.archive }}
+          sbom-path: ${{ steps.release_files.outputs.sbom }}
+
+      - name: Publish the tagged release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $Archive = Get-ChildItem -LiteralPath dist -Filter '*.7z' -File -ErrorAction Stop
+
+          if (@($Archive).Count -ne 1) {
+            throw "Expected one release archive, found $(@($Archive).Count)."
+          }
+
+          $Hash = (Get-FileHash -LiteralPath $Archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $Tag = $env:GITHUB_REF_NAME
+          $Changelog = Get-Content -LiteralPath CHANGELOG.md -Raw
+          $Pattern = '(?ms)^##\s+' + [regex]::Escape($Tag) + '\s*\r?\n(.*?)(?=^##\s+|\z)'
+          $Match = [regex]::Match($Changelog, $Pattern)
+
+          if (-not $Match.Success) {
+            throw "CHANGELOG.md does not contain a release section for $Tag."
+          }
+
+          $ReleaseChanges = $Match.Groups[1].Value.Trim()
+          $Notes = @'
+          ## What changed
+
+          __RELEASE_CHANGES__
+
+          ## Download and use
+
+          Complete Windows x64 source and prebuilt distribution.
+
+          The single `.7z` asset contains the complete tagged source, `hashcat.exe`, every module/bridge/feed DLL, required MinGW runtime DLLs, build scripts, build metadata, an SPDX SBOM, and an internal `SHA256SUMS` manifest.
+
+          Run the included binary immediately with `.\hashcat.exe`. To rebuild from the included source, run `.\build-windows.ps1 -Action Rebuild`.
+
+          Archive SHA-256: `__ARCHIVE_SHA256__`
+
+          Verify the signed GitHub provenance and SBOM attestations with `gh attestation verify <archive.7z> --repo Shooter3k/shooter_hashcat`.
+
+          See the tagged `CHANGELOG.md` for implementation and verification details.
+          '@
+          $Notes = $Notes.Replace('__RELEASE_CHANGES__', $ReleaseChanges).Replace('__ARCHIVE_SHA256__', $Hash)
+
+          gh release create $Tag $Archive.FullName --verify-tag --title "shooter_hashcat $Tag" --notes $Notes

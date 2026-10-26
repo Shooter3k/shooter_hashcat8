@@ -1308,6 +1308,22 @@ Results depend on the device, runtime and workload.
 
 * changes v7.1.2 -> v8.0.0
 
+- Rules: Bound literal-character rejection by the candidate length so embedded NUL bytes are handled correctly, and avoid initializing unused CPU rule memory and duplicate output-buffer clearing
+- Multi-hash: Add `--multi-hash-modes=LIST` with ordered sequential execution for every available numeric or mdxfind e-mode, mode-tagged output/potfile isolation, restore support, and an automatic one-pass GPU implementation for 23 compatible raw, UTF-16LE, and common unsalted digest-chain families
+- Distribution: Remove the standalone `shooterctl` companion, its source, and its package/build requirements from standard `shooter_hashcat`
+- Status: Always show Remaining and Recovered/Time in the normal status display, including for jobs with 1,000 or fewer digests
+- Status: Show live current and average minute recovery values during the first minute instead of reporting N/A
+- Terminal: Shorten the interactive outfile-directory command label to `[i]gnore outfile` without changing its key or behavior
+- Diagnostics: Add opt-in `--task-time-breakdown` output for normal attacks, including preparation, cracking, cleanup, detailed startup stages, seconds, and percentages; keep it disabled by default
+- Status: Print the full human-readable `s` status page before cracking workers start and again when the attack completes
+- Attack-Mode 13: Start the normal interactive keyboard handler so the command menu and status/control keys work during ordered-pipeline attacks
+- Attack-Mode 13: Calculate Time.Estimated from the complete pipeline progress and measured aggregate speed instead of reporting zero after cracking starts
+- Attack-Mode 13: Reuse unchanged stage prefixes, keep small wordlists resident, and advance wordlist cursors across device work ranges to remove redundant host candidate generation
+- Attack-Mode 13: Batch a safe trailing product of wordlists, masks, and rule stages into up to 65,536 native GPU rules, with indexed outer-wordlist dispatch, exact fallback behavior, and amplifier-aware status/restore accounting
+- Attack-Mode 13: Keep `--stdout` candidate output prompt-free and use the direct compressed host buffer path
+- Testing: Add exhaustive mode-13 ordering and all-permutation GPU benchmark harnesses
+- Kernels: If an actual optimized kernel selected by `-O` rejects 100% of the supplied hashes during parsing and the mode has a pure kernel, rebuild the complete session once without `-O`; preserve the pure parser error and stop if that retry also rejects the input
+
 ##
 ## Release Highlights
 ##
@@ -1466,6 +1482,19 @@ a traceback. On 28 i7-14700K threads, a SHA-256 plugin reached 611 kH/s, up from
 ## Migration and Compatibility
 ##
 
+- Added hash-mode: phpBB3 legacy rehash [bcrypt(phpass($pass))]
+- Added hash-mode: phpBB3 legacy rehash [bcrypt(phpass(md5($pass)))]
+- Added hash-mode: GPG (AES-OCB-128 (SHA-1($pass)))
+- Added hash-mode: KeePass AESKDF (KDBX v4)
+- Added hash-mode: Kerberos 5, etype 23, TGS-REP (NT)
+- Added hash-mode: Kerberos 5, etype 23, AS-REP (NT)
+- Added hash-mode: Wordpress bcrypt(hmac-sha384($pass))
+- Added hash-mode: gost12512crypt [$gost12512hash$] (Unix)
+- Added hash-mode: phpass(md5($pass))
+- Added hash-mode: Symfony Legacy SHA256
+- Added hash-mode: yescrypt
+- Added hash-mode: gost-yescrypt
+- Added hash-mode: scryptcrypt, scrypt (Unix)
 Check this section before updating scripts, plugins, packages or distributed jobs. It covers changes
 that may require action.
 
@@ -1728,6 +1757,32 @@ that may require action.
 ## New Hash Modes
 ##
 
+- Attack-mode 8: Generate candidates from a feed plugin instead of a built-in attack
+- Attack-Mode 8: Feeds can be written in C or Rust and are named like a module, not pathed
+- Attack-Mode 8: Shipped feeds are: wordlist, stdin, random and rust_random
+- Attack-Mode 8: Feeds support implementations which can't report a keyspace
+- Attack-Mode 8: A feed that cannot report a keyspace runs without a progress denominator
+- Attack-Mode 0: Wordlists are now read through the attack-mode 8 wordlist feed, which can seek
+- Attack-Mode 0: Several wordlists now form one keyspace, so --skip and --limit apply to all of them
+- Attack-Mode 0: Reading candidates from stdin is now a feed and appears as Feed (stdin)
+- Attack-Mode 0: --skip, --limit and --restore now work on stdin if the same stream is fed again
+- Attack-Mode 1: Both dictionaries are now read through a feed, with --slow-candidates as well
+- Attack-Mode 9: Compares wordlist lines against unique salts, refusing files it once accepted
+- Attack-Mode 9: A hash file of username, separator and hash is now split by hashcat, with no wordlist
+- Attack-Mode 9: The username in front of the first separator becomes the candidate, and rules apply
+- Attack-Mode 1: Accepts two or more wordlists; the former private Shooter modes 11-14 were removed in favor of this dynamic form
+- Attack-Mode 1: Whole-candidate-rule status reports the actual left dictionary instead of `(null)`
+- Attack-Modes 1, 3, 6, and 7: Rules can be applied after the complete candidate is assembled
+- Attack-Mode 8: Retains native rule support; attack-mode 9 retains native association-rule support
+- Terminal: Quit now reports GPU drain, worker, service, resource-release, and finalization progress
+- Mask attacks: --increment and mask files now form one keyspace, so --skip and --limit apply to all
+- Mask attacks: --keyspace now answers for the whole increment or mask file instead of being refused
+- Attack-Mode 12: A hybrid attack where the mask says where the word goes, with ?w marking the place
+- Attack-Mode 12: ?w?d?d is what -a 6 does and ?d?d?w is what -a 7 does, and mask on both sides is new
+- Attack-Mode 12: ?q marks a word from a second wordlist and has to come after ?w, so ?w?q is -a 1
+- Attack-Mode 12: Literals work anywhere in the mask, so Pass?w?d?d is a valid mask
+- Attack-Mode 13: Any number of wordlists, masks and rule files can appear in any command-line order
+- Attack-Mode 13: Components run left-to-right; each rule stage transforms the complete prefix to its left
 - Added mode 3300:  MD5(Sun), SunMD5
 - Added mode 4000:  Hash Recipe, a recipe given with "--hash-recipe"
 - Added mode 17050: GPG (AES-OCB-128 (SHA-1($pass)))
@@ -2152,6 +2207,57 @@ Results depend on the device, runtime and workload.
 ## Improvements
 ##
 
+- Wordlists: First-use seek databases are built with parallel SIMD newline counting, existing seek databases remain compatible, and the common candidate feed has less per-word overhead
+- Docker: Added hashcat-toolchain
+- Docker: Added Ubuntu 26.04 runtime images for CUDA and AMD
+- Docker: Added an Ubuntu 18.04 image with separate gcc/mingw and clang builds
+- Docker: Updated the bundled Python to 3.14.6 and Rust to 1.97.1
+- Docker: Removed the Ubuntu 18.04 build because its mingw-w64 cannot link current Rust
+- Build: Disabled LTO by default; release binaries still enable it
+- Build: Disabled setShouldMaximizeConcurrentCompilation in ext_metal.m due to a macOS Tahoe crash
+- Build: The core is now one shared library that the frontend and every plugin link against, so the unpacked release drops from about 413 MB to about 91 MB
+- Build: The development install now ships the headers the plugin API is declared in and the vendored headers they need, instead of every header in the tree
+- Build: Plugins are no longer compiled for the processor that builds them, which takes about a third off a clean build
+- Build: The binaries now name the hardening flags they are built with instead of inheriting them from the build machine
+- Build: A DEBUG=1 build keeps its debug information instead of having it stripped off at the link
+- Build: Two builds of one commit are now the same bytes, with SOURCE_DATE_EPOCH and PRODUCTION=1 pinning what would otherwise move
+- Build: The build tracks its own dependencies now, so editing a shared module body, a feed header or a bundled dependency rebuilds what uses it
+- Help: -D 3 is now described as 'OpenCL Accelerator'; bridge hardware is selected by hash-mode and never by -D
+- Rules: Added the 'convert to lower hex' and 'convert to upper hex' operations
+- Rules: Added the 'insert every' operation
+- Rules: Added the 'shift case' operation
+- Rules: Added the 'add byte value' operation
+- Wordlists: Added runtime-selected vectorized line scanning, AVX2 on x86 and NEON on arm64
+- Building: Added support for Android and Termux
+- Building: Added support for LoongArch, PowerPC and MIPS
+- Building: Added OpenBSD, NetBSD and MSYS2 jobs to the GitHub workflow
+- Rust Bridge: Bridge parameters are now passed to the plugin
+- Rust Bridge: Both bridges now share one hashcat-sys crate for their bindings
+- Rust: Added a GitHub action that checks and tests the Rust code
+- Documentation: Added docs/hashcat-rust-plugin-quickstart.md
+- Documentation: Added a usage and advice notice to every module
+- Documentation: Added module numbers and extraction advice to the 2hashcat scripts
+- Modules: PBKDF2-based modes now accept iteration counts of up to 8 digits
+- Modules: GPG (CAST5 (SHA-1($pass))) now supports nonzero IVs and s2ktype 3
+- Modules: Added --hash-copy to keep the original hash line for the potfile and status output
+- Startup: Hash parsing errors now explain what is wrong and name the part of the line that failed
+- Startup: Module advice notices are now suppressed by --quiet
+- Testing Framework: LUKS1 and LUKS2 test containers are now generated on demand
+- Status View: Devices of the same kind share one speed line showing the member count
+- Status View: Grouped temperatures show the hottest members and count the rest
+- Backends: OpenCL clones share contexts and programs; disable with HASHCAT_CLSHARE=0
+- Backends: Memory budgets are divided among virtual devices on one physical device
+- Backends: A failed clone no longer causes the remaining clones to allocate resources
+- Bridges: Added three optional entry points for units made from multiple components
+- Attack-Mode 0: Reading candidates from a pipe no longer slows down as devices are added
+- Startup: Hash files, potfiles, rule files and mask files are read about three times faster
+- Status View: Attacks reading one source per round report their position again in Guess.Queue
+- Threads: Updated thread macros and types
+- Benchmark: Added a workaround for a CUDA benchmark memory leak caused by register spilling
+- secp256k1: inv_mod now uses a fixed-iteration safegcd inverse; -D USE_LEGACY_BINARY_GCD_INV_MOD restores the binary GCD
+- secp256k1: Factored the repeated Jacobian to affine conversion into point_to_affine
+- Kernels: Added HASHCAT_FORCE_NO_INLINE to build with -D FORCE_NO_INLINE for runtimes that inline the helpers into one slow-to-compile function
+- Backends: Environment on/off switches share one hc_env_flag helper
 ## Backends: OpenCL, tuning and memory
 
 - OpenCL clones now share contexts and programs and split the physical device's memory budget. The

@@ -132,37 +132,8 @@ typedef enum event_identifier
   EVENT_HASHLIST_PARSE_INPUT_PRE   = 0x0000005a,
   EVENT_KERNEL_BUILD_POST          = 0x00000144,
   EVENT_KERNEL_BUILD_PRE           = 0x00000145,
-  EVENT_HASHLIST_SORT_HASH_POST    = 0x00000053,
-  EVENT_HASHLIST_SORT_HASH_PRE     = 0x00000054,
-  EVENT_HASHLIST_SORT_SALT_POST    = 0x00000055,
-  EVENT_HASHLIST_SORT_SALT_PRE     = 0x00000056,
-  EVENT_HASHLIST_UNIQUE_HASH_POST  = 0x00000057,
-  EVENT_HASHLIST_UNIQUE_HASH_PRE   = 0x00000058,
-  EVENT_INNERLOOP1_FINISHED        = 0x00000060,
-  EVENT_INNERLOOP1_STARTING        = 0x00000061,
-  EVENT_INNERLOOP2_FINISHED        = 0x00000070,
-  EVENT_INNERLOOP2_STARTING        = 0x00000071,
-  EVENT_LOG_ERROR                  = 0x00000080,
-  EVENT_LOG_INFO                   = 0x00000081,
-  EVENT_LOG_WARNING                = 0x00000082,
-  EVENT_LOG_ADVICE                 = 0x00000083,
-  EVENT_MONITOR_RUNTIME_LIMIT      = 0x00000090,
-  EVENT_MONITOR_STATUS_REFRESH     = 0x00000091,
-  EVENT_MONITOR_TEMP_ABORT         = 0x00000092,
-  EVENT_MONITOR_TEMP_ABORT_FEEDER  = 0x00000099,
   EVENT_MONITOR_TEMP_ABORT_BRIDGE  = 0x0000009a,
-  EVENT_MONITOR_THROTTLE1          = 0x00000093,
-  EVENT_MONITOR_THROTTLE2          = 0x00000094,
-  EVENT_MONITOR_THROTTLE3          = 0x00000095,
-  EVENT_MONITOR_PERFORMANCE_HINT   = 0x00000096,
-  EVENT_MONITOR_NOINPUT_HINT       = 0x00000097,
-  EVENT_MONITOR_NOINPUT_ABORT      = 0x00000098,
   EVENT_MONITOR_STDIN_OVERRUN      = 0x0000009b,
-  EVENT_BACKEND_SESSION_POST       = 0x000000a0,
-  EVENT_BACKEND_SESSION_PRE        = 0x000000a1,
-  EVENT_BACKEND_SESSION_HOSTMEM    = 0x000000a2,
-  EVENT_BACKEND_DEVICE_INIT_POST   = 0x000000a3,
-  EVENT_BACKEND_DEVICE_INIT_PRE    = 0x000000a4,
   EVENT_OUTCHECK_PREFLIGHT_POST    = 0x00000150,
   EVENT_OUTCHECK_PREFLIGHT_PRE     = 0x00000151,
   EVENT_OUTCHECK_CRACKED           = 0x00000152,
@@ -1052,6 +1023,8 @@ typedef enum guess_mode
   GUESS_MODE_HYBRID_CS                  = 19,
   GUESS_MODE_HYBRID_Q                   = 20,
   GUESS_MODE_HYBRID_Q_CS                = 21,
+  GUESS_MODE_COMBINATOR_MULTI           = 22,
+  GUESS_MODE_MULTI_HYBRID               = 23,
 
 } guess_mode_t;
 
@@ -1076,6 +1049,8 @@ typedef enum user_options_defaults
   AUTODETECT                = false,
   BACKEND_DEVICES_VIRTMULTI = 1,
   BACKEND_DEVICES_VIRTHOST  = 1,
+  BACKEND_DEVICES_KEEPFREE  = 1,
+  WORKLOAD_PROFILE          = 2,
   BENCHMARK_ALL             = false,
   BENCHMARK_JSON            = false,
   BENCHMARK_MAX             = 99999,
@@ -1173,6 +1148,9 @@ typedef enum user_options_defaults
   SPEED_ONLY               = false,
   STATUS                   = false,
   STATUS_JSON              = false,
+  STATUS_RESTORE_SUB       = false,
+  STAGE_PROFILE            = false,
+  STAGE_PROFILE_JSON       = false,
   PIPELINE_STATS           = false,
   TASK_TIME_BREAKDOWN      = false,
   STATUS_TIMER             = 10,
@@ -1326,6 +1304,20 @@ typedef enum user_options_map
   IDX_SPEED_ONLY                = 0xff48,
   IDX_STATUS                    = 0xff4a,
   IDX_STATUS_JSON               = 0xff4b,
+  IDX_STATUS_RESTORE_SUB        = 0xfe00,
+  IDX_STAGE_PROFILE             = 0xfe01,
+  IDX_STAGE_PROFILE_JSON        = 0xfe02,
+  IDX_MULTI_HASH_MODES          = 0xfe03,
+  IDX_CANDIDATE_MIN_UPPER       = 0xfe04,
+  IDX_CANDIDATE_MIN_LOWER       = 0xfe05,
+  IDX_CANDIDATE_MIN_DIGIT       = 0xfe06,
+  IDX_CANDIDATE_MIN_SYMBOL      = 0xfe07,
+  IDX_REQUIRE_UPPER             = 0xfe08,
+  IDX_REQUIRE_LOWER             = 0xfe09,
+  IDX_REQUIRE_DIGIT             = 0xfe0a,
+  IDX_REQUIRE_SYMBOL            = 0xfe0b,
+  IDX_BACKEND_DEVICES_KEEPFREE  = 0xfe80,
+  IDX_STDOUT_AUTOHEX            = 0xfe81,
   IDX_STATUS_TIMER              = 0xff4c,
   IDX_STDOUT_FLAG               = 0xff4d,
   IDX_STDIN_COUNT               = 0xff8f,
@@ -2262,6 +2254,7 @@ typedef struct hc_device_param
   u64     outerloop_progress;
 
   u64     innerloop_pos;
+  bool    stdout_batch_complete;
   u64     innerloop_left;
 
   // The base words of a slow hash launch. The launch holds innerloop_left amplifier items over all of
@@ -2686,6 +2679,7 @@ typedef struct backend_ctx
   bool                extra_size_warning;
   bool                mixed_warnings;
   bool                self_test_warnings;
+  bool                cuda_startup_error;  // set when a CUDA context cannot be created/selected; triggers a clean-session retry
 
   // generic
 
@@ -2986,6 +2980,12 @@ typedef struct outfile_ctx
 
   char   *filename;
 
+  // After one full retry window fails, later cracks still try the outfile
+  // once but do not repeatedly stall the cracking threads. A new timed retry
+  // window is allowed when this cooldown expires.
+
+  time_t retry_after;
+
   hc_thread_mutex_t mux_outfile;
 
 } outfile_ctx_t;
@@ -3083,6 +3083,18 @@ typedef struct restore_data
 
   char **argv;
 
+  // Version 721 adds an exact byte boundary for resumable --stdout -o
+  // sessions. Keep new on-disk fields after argv so version 720 restore
+  // files retain their original fixed-header size.
+
+  u64  stdout_output_size;
+  u32  stdout_flags;
+  u64  attack13_amplifier;
+
+  // Version 723 records which entry in --multi-hash-modes owns words_cur.
+
+  u32  multi_hash_modes_pos;
+
 } restore_data_t;
 
 typedef struct pidfile_data
@@ -3140,6 +3152,15 @@ typedef struct restore_ctx
 
   bool written;
 
+  // Protected by outfile_ctx->mux_outfile. Candidate batches may finish on
+  // different devices, but --stdout must commit them in keyspace order so a
+  // restore point and an outfile byte boundary describe the same prefix.
+
+  u64  stdout_next_words;
+  u64  stdout_committed_words;
+  u64  stdout_output_size;
+  bool stdout_output_size_valid;
+
 } restore_ctx_t;
 
 typedef struct pidfile_ctx
@@ -3169,6 +3190,8 @@ typedef struct out
 
   char   buf[STDOUT_BUFSIZ];
   int    len;
+  bool   error;
+  bool   abort;
   bool   write_failed;
   bool   always_ascii;
   bool   autohex;
@@ -3214,6 +3237,13 @@ typedef struct user_options
 
   int          hc_argc;
   char       **hc_argv;
+  u32         *hc_argv_pos;
+
+  // getopt permutes argv while it collects options. Attack-mode 13 needs the original positions
+  // of positional sources and rule options, so retain the incoming pointer order for that parse.
+
+  int          hc_argv_original_cnt;
+  char       **hc_argv_original;
 
   // The vector the attack mode alias built, kept only so that it can be freed. hc_argv points at it
   // while the alias is in force and at argv otherwise, so it cannot be freed through hc_argv.
@@ -3233,6 +3263,10 @@ typedef struct user_options
   bool         bypass_eta_chgd;
   bool         bypass_threshold_chgd;
   bool         hash_mode_chgd;
+  bool         multi_hash_modes_chgd;
+  bool         workload_profile_chgd;
+  bool         multi_hash_modes_shared;
+  bool         hccapx_message_pair_chgd;
   bool         identify;
   bool         increment_max_chgd;
   bool         increment_min_chgd;
@@ -3307,9 +3341,13 @@ typedef struct user_options
   bool         length_sort_disable;
   bool         status;
   bool         status_json;
+  bool         status_restore_sub;
+  bool         stage_profile;
+  bool         stage_profile_json;
   bool         pipeline_stats;
   bool         task_time_breakdown;
   bool         stdout_flag;
+  bool         stdout_autohex;
   bool         stdin_count_chgd;
   bool         stdin_timeout_abort_chgd;
   bool         stdin_timeout_flush_chgd;
@@ -3333,6 +3371,7 @@ typedef struct user_options
   char        *lookup;
   char        *lookup_alias;    // "lookup=" plus the above, when -a 4 is handed the question
   char        *markov_hcstat2;
+  char        *multi_hash_modes;
   char        *backend_devices;
   char        *opencl_device_types;
   char        *outfile;
@@ -3341,6 +3380,7 @@ typedef struct user_options
   char        *reject_masks;
   char        *restore_file_path;
   char       **rp_files;
+  u32         *rp_files_pos;
   char        *rp_gen_func_sel;
   char        *cache_path;
   char        *profile_dir;
@@ -3391,10 +3431,21 @@ typedef struct user_options
   u32          bypass_delay;
   u32          bypass_eta;
   u32          bypass_threshold;
+  u32          candidate_min_upper;
+  u32          candidate_min_lower;
+  u32          candidate_min_digit;
+  u32          candidate_min_symbol;
   u32          debug_mode;
   u32          hwmon_temp_abort;
   u32          hash_info;
   int          hash_mode;
+  int          multi_hash_mode_output;
+  int         *multi_hash_modes_buf;
+  u32          multi_hash_modes_cnt;
+  u32          multi_hash_modes_pos;
+  u32          backend_devices_keepfree;
+  u32          workload_profile;
+  u32          hccapx_message_pair;
   u32          hook_threads;
   u32          increment_max;
   u32          increment_min;
@@ -3409,6 +3460,7 @@ typedef struct user_options
   u32          restore_timer;
   u32          rp_files_cnt;
   u32          rp_gen;
+  u32          rp_gen_pos;
   u32          rp_gen_func_max;
   u32          rp_gen_func_min;
   u32          rp_gen_seed;
@@ -3486,6 +3538,7 @@ typedef struct user_options_extra
   // makes, with the wordlist taken out of the hash file instead of out of a second file.
 
   bool   association_autosplit;
+  bool   whole_candidate_rules;
 
 } user_options_extra_t;
 
@@ -3561,8 +3614,18 @@ typedef struct induct_ctx
 typedef struct outcheck_ctx
 {
   bool enabled;
+  bool ignore;
+
+  u32 digests_done;
 
   char *root_directory;
+
+  char           **out_files;
+  outfile_data_t  *out_info;
+  int              out_cnt;
+  time_t           folder_mtime;
+
+  hc_thread_mutex_t mux_ignore;
 
 } outcheck_ctx_t;
 
@@ -3593,6 +3656,17 @@ typedef struct combinator_ctx
 {
   bool enabled;
 
+  int    dicts_cnt;
+  char **dicts;
+  u64   *combs_counts;
+
+  char *dict1;
+  char *dict2;
+  char *dict3;
+  char *dict4;
+  char *dict5;
+  char *dict6;
+
   // Whether the two feed instances were swapped so that the bigger wordlist is the base word source.
   // Only a mask that is two wordlists and nothing else can be swapped, and the amplifier then goes in
   // front of the base word rather than behind it, so that the candidate is still the first wordlist's
@@ -3602,9 +3676,59 @@ typedef struct combinator_ctx
 
   u32 combs_mode;
   u64 combs_cnt;
+  u64 combs1_cnt;
+  u64 combs2_cnt;
+  u64 combs3_cnt;
+  u64 combs4_cnt;
+  u64 combs5_cnt;
+  u64 combs6_cnt;
 
 } combinator_ctx_t;
 
+typedef enum attack13_stage_type
+{
+  ATTACK13_STAGE_WORDLIST = 1,
+  ATTACK13_STAGE_MASK     = 2,
+  ATTACK13_STAGE_RULES    = 3,
+
+} attack13_stage_type_t;
+
+typedef struct attack13_mask
+{
+  char *mask;
+
+  cs_t *css_buf;
+  cs_t *root_css_buf;
+
+  u32 css_cnt;
+  u64 candidates;
+  u64 offset;
+
+} attack13_mask_t;
+
+typedef struct attack13_stage
+{
+  attack13_stage_type_t type;
+
+  char *source;
+
+  u32 command_pos;
+  u32 wordlist_ordinal;
+
+  u64 candidates;
+  u64 stride;
+
+  attack13_mask_t *masks;
+  u32              masks_cnt;
+
+  char **rules;
+  u32   *rule_lens;
+  u32    rules_cnt;
+
+  kernel_rule_t *generated_rules;
+  bool           generated;
+
+} attack13_stage_t;
 // Why a mask did not reach the candidate --lookup asked about. Which of the three it is decides what
 // the user can do about it, so they are kept apart rather than reported as one refusal.
 
@@ -3790,6 +3914,23 @@ typedef struct mask_ctx
   bool   has_q;
   u32    pre_len;
   u32    mid_len;
+
+  // Attack-mode 13 is a left-to-right pipeline of wordlist, mask and rule stages. Every stage is a
+  // Cartesian position, and a rule stage transforms the complete prefix assembled before it.
+
+  attack13_stage_t *attack13_stages;
+  u32               attack13_stages_cnt;
+  u32               attack13_wordlists_cnt;
+  u64               attack13_candidates;
+
+  // A safe trailing part of the ordered pipeline can be represented as native kernel rules. The
+  // host then materializes only the stages before attack13_host_stages_cnt and each device expands
+  // every host prefix by attack13_amplifier without changing the complete candidate keyspace.
+
+  u32               attack13_host_stages_cnt;
+  u32               attack13_host_wordlists_cnt;
+  u64               attack13_amplifier;
+  bool              attack13_gpu_amplified;
 
   hcstat_table_t *root_table_buf;
   hcstat_table_t *markov_table_buf;
@@ -4075,6 +4216,8 @@ typedef struct generic_ctx
 
   bool workv_owned;
 
+  bool threads_initialized;
+
   hc_dynlib_t lib;
 
   GENERIC_GLOBAL_INIT      global_init;
@@ -4272,6 +4415,10 @@ typedef struct hashcat_status
   int         guess_base_count;
   double      guess_base_percent;
   char       *guess_mod;
+  char       *guess_mod2;
+  char       *guess_mod3;
+  char       *guess_mod4;
+  char       *guess_mod5;
 
   // The wordlist a ?q names. Guess.Mod is the mask for -a 12 and the mask does not say which wordlist
   // the ?q reads, so it is carried beside it rather than folded into it.
@@ -4391,6 +4538,13 @@ typedef struct status_ctx
 
   bool accessible;
 
+  // Set when every input hash is rejected while an actual optimized kernel is selected and the
+  // same mode has a pure kernel. The process boundary uses this to rebuild the complete session
+  // without -O exactly once; changing the option inside a built session would retain optimized
+  // parser limits and kernel choices.
+
+  bool optimized_kernel_parse_all_failed;
+
   u32  devices_status;
 
   // An exhausted round with more of the queue after it holds its final status back, and the next
@@ -4432,6 +4586,9 @@ typedef struct status_ctx
   bool checkpoint_taken;
 
   bool finish_shutdown;
+
+  u32 checkpoint_threads_active;
+  u32 checkpoint_threads_waiting;
 
   hc_thread_mutex_t mux_dispatcher;
   hc_thread_mutex_t mux_counter;
@@ -4551,9 +4708,16 @@ typedef struct status_ctx
   u32  stdin_read_timeout_cnt;
 
   /**
-   * exit code refinement
+   * runtime limit [e]xtend / [l]ower features (appended to preserve struct layout)
    */
 
+  u32         runtime_status;
+  hc_timer_t  timer_runtime_paused;
+  double      msec_runtime_paused;
+  bool        runtime_lower_enabled; // reserved for layout compatibility with the former 2x mode
+  hc_timer_t  timer_runtime_lowered; // reserved for layout compatibility with the former 2x mode
+  double      msec_runtime_lowered;  // fixed cumulative reduction from [l]ower presses
+  u32         runtime_lower_percent;
   // What an exit -1 becomes, see status_rc.c. 0 until an error names who has to act.
 
   rc_final_t rc_error;
@@ -4600,13 +4764,37 @@ typedef struct hashlist_parse
 
 } hashlist_parse_t;
 
+#define MAX_OLD_EVENTS 10
+#define MAX_ERROR_REPORT_WARNINGS 64u
+
 typedef struct event_ctx
 {
+  char   old_buf[MAX_OLD_EVENTS][HCBUFSIZ_LARGE];
+  size_t old_len[MAX_OLD_EVENTS];
+  int    old_cnt;
+
   char   msg_buf[HCBUFSIZ_LARGE];
   size_t msg_len;
   bool   msg_newline;
 
   size_t prev_len;
+  bool   prev_on_stderr;
+
+  const char *error_report_version;
+  int         error_report_argc;
+  char      **error_report_argv;
+  char        error_report_path[HCBUFSIZ_TINY];
+  bool        error_report_configured;
+  bool        error_report_created;
+  bool        error_report_announced;
+  bool        error_report_failed;
+  bool        error_report_line_open;
+  u32         error_report_line_id;
+  char        error_report_warnings[MAX_ERROR_REPORT_WARNINGS][HCBUFSIZ_SMALL];
+  size_t      error_report_warning_len[MAX_ERROR_REPORT_WARNINGS];
+  bool        error_report_warning_newline[MAX_ERROR_REPORT_WARNINGS];
+  u32         error_report_warning_next;
+  u32         error_report_warning_count;
 
   // How many lines have been logged, and whether the last of them was a blank one. They exist so
   // that a caller who brackets somebody else's output can tell whether there was any and whether it
@@ -5022,6 +5210,10 @@ struct hashcat_ctx
   user_options_t        *user_options;
 
   void (*event) (const u32, struct hashcat_ctx *, const void *, const size_t);
+
+  double pipe_profile_msec[PIPE_SLOTS];
+  u64 pipe_profile_launches;
+  u64 pipe_profile_candidates;
 
 };
 

@@ -495,7 +495,8 @@ static tuning_db_entry_t *tuning_db_search_real (hashcat_ctx_t *hashcat_ctx, con
 {
   tuning_db_t *tuning_db = hashcat_ctx->tuning_db;
 
-  static tuning_db_entry_t s;
+  // Device initialization searches concurrently; the key must be per call.
+  tuning_db_entry_t s;
 
   // first we need to convert all spaces in the device_name to underscore
 

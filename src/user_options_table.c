@@ -17,6 +17,7 @@
 #include "recipe.h"
 #include "module_options.h"
 #include "user_options_table.h"
+#include "mdxfind_modes.h"
 
 #ifdef WITH_BRAIN
 #include "brain.h"
@@ -368,6 +369,7 @@ static const option_action_t action_precedence[ACTION_COUNT] =
 
 static bool vf_attack_mode         (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_hash_mode           (option_table_t *table, const option_id_t id, option_text_t *text);
+static bool sf_shooter_rp_gen      (const option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_separator           (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_outfile_format      (option_table_t *table, const option_id_t id, option_text_t *text);
 static bool vf_lookup              (option_table_t *table, const option_id_t id, option_text_t *text);
@@ -419,6 +421,26 @@ static bool sf_device_types        (const option_table_t *table, const option_id
 
 static const option_rule_t option_rules[OPTION_COUNT] =
 {
+  [OPT_STDOUT_AUTOHEX] = { .type = OPTION_TYPE_FLAG, .actions = ACT_STDOUT },
+  [OPT_STATUS_RESTORE_SUB] = { .type = OPTION_TYPE_FLAG, .actions = ACT_CRACK },
+  [OPT_STAGE_PROFILE] = { .type = OPTION_TYPE_FLAG, .actions = ACT_CRACK | ACT_BENCHMARK | ACT_SPEED_ONLY },
+  [OPT_STAGE_PROFILE_JSON] = { .type = OPTION_TYPE_FLAG, .actions = ACT_CRACK | ACT_BENCHMARK | ACT_SPEED_ONLY },
+  [OPT_MULTI_HASH_MODES] = {
+    .type = OPTION_TYPE_STR, .flags = OPTION_FLAG_NONEMPTY,
+    .actions = ACT_CRACK | ACT_SHOW | ACT_LEFT, .excludes = { OPT_HASH_MODE, OPT_REMOVE },
+  },
+  [OPT_CANDIDATE_MIN_UPPER] = { .type = OPTION_TYPE_U32, .flags = OPTION_FLAG_MAX, .max = PW_MAX, .actions = ACT_ATTACK },
+  [OPT_CANDIDATE_MIN_LOWER] = { .type = OPTION_TYPE_U32, .flags = OPTION_FLAG_MAX, .max = PW_MAX, .actions = ACT_ATTACK },
+  [OPT_CANDIDATE_MIN_DIGIT] = { .type = OPTION_TYPE_U32, .flags = OPTION_FLAG_MAX, .max = PW_MAX, .actions = ACT_ATTACK },
+  [OPT_CANDIDATE_MIN_SYMBOL] = { .type = OPTION_TYPE_U32, .flags = OPTION_FLAG_MAX, .max = PW_MAX, .actions = ACT_ATTACK },
+  [OPT_REQUIRE_UPPER] = { .type = OPTION_TYPE_FLAG, .actions = ACT_ATTACK },
+  [OPT_REQUIRE_LOWER] = { .type = OPTION_TYPE_FLAG, .actions = ACT_ATTACK },
+  [OPT_REQUIRE_DIGIT] = { .type = OPTION_TYPE_FLAG, .actions = ACT_ATTACK },
+  [OPT_REQUIRE_SYMBOL] = { .type = OPTION_TYPE_FLAG, .actions = ACT_ATTACK },
+  [OPT_BACKEND_DEVICES_KEEPFREE] = {
+    .type = OPTION_TYPE_U32, .flags = OPTION_FLAG_MAX, .max = 100,
+    .def = BACKEND_DEVICES_KEEPFREE, .actions = ACT_CRACK | ACT_BENCHMARK | ACT_SPEED_ONLY,
+  },
   [OPT_ADVICE_DISABLE] =
   {
     .type         = OPTION_TYPE_FLAG,
@@ -631,13 +653,13 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   {
     .type         = OPTION_TYPE_STR,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (0) | AM (1) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12),
+    .attack_modes = AM (0) | AM (1) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12) | AM (13),
   },
   [OPT_ENCODING_TO] =
   {
     .type         = OPTION_TYPE_STR,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (0) | AM (1) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12),
+    .attack_modes = AM (0) | AM (1) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12) | AM (13),
   },
   [OPT_EXAMPLE_HASHES] =
   {
@@ -679,7 +701,7 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .def          = RP_GEN,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
     .attack_modes = AM_ALL,
-    .excludes     = { OPT_RP_FILE },
+    .static_fn    = sf_shooter_rp_gen,
   },
   [OPT_RP_GEN_SEED] =
   {
@@ -964,13 +986,13 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   {
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12),
+    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12) | AM (13),
   },
   [OPT_MARKOV_DISABLE] =
   {
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12),
+    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12) | AM (13),
     .excludes     = { OPT_MARKOV_CLASSIC, OPT_MARKOV_INVERSE },
   },
   [OPT_MARKOV_HCSTAT2] =
@@ -978,20 +1000,20 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .type         = OPTION_TYPE_STR,
     .flags        = OPTION_FLAG_NONEMPTY,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE,
-    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12),
+    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12) | AM (13),
   },
   [OPT_MARKOV_INVERSE] =
   {
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12),
+    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12) | AM (13),
   },
   [OPT_MARKOV_THRESHOLD] =
   {
     .type         = OPTION_TYPE_U32,
     .def          = MARKOV_THRESHOLD,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
-    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12),
+    .attack_modes = AM (3) | AM (6) | AM (7) | AM (12) | AM (13),
   },
   [OPT_METAL_COMPILER_RUNTIME] =
   {
@@ -1180,13 +1202,11 @@ static const option_rule_t option_rules[OPTION_COUNT] =
     .late         = LATE_FEED_ENGINE,
   },
 
-  // user_options_init () has room for 256 rules files
+  // user_options_getopt () sizes the rules arrays to the command line.
 
   [OPT_RP_FILE] =
   {
     .type         = OPTION_TYPE_STR,
-    .flags        = OPTION_FLAG_MAX,
-    .max          = 256,
     .actions      = ACT_CRACK | ACT_STDOUT | ACT_KEYSPACE | ACT_SPEED_ONLY,
     .attack_modes = AM_ALL,
   },
@@ -1332,16 +1352,17 @@ static const option_rule_t option_rules[OPTION_COUNT] =
   {
     .type         = OPTION_TYPE_FLAG,
     .actions      = ACT_CRACK | ACT_STDOUT,
-    .attack_modes = AM (0) | AM (1) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12),
+    .attack_modes = AM (0) | AM (1) | AM (6) | AM (7) | AM (8) | AM (9) | AM (12) | AM (13),
   },
-
-  // -w selected one of four launch budgets. There is one budget now, and every tutorial and front end
-  // still passes it, so every action takes it and nothing about it is checked.
 
   [OPT_WORKLOAD_PROFILE] =
   {
-    .type         = OPTION_TYPE_STR,
-    .flags        = OPTION_FLAG_LEGACY,
+    .type         = OPTION_TYPE_U32,
+    .flags        = OPTION_FLAG_MIN | OPTION_FLAG_MAX,
+    .min          = 1,
+    .max          = 4,
+    .def          = WORKLOAD_PROFILE,
+    .actions      = ACT_CRACK | ACT_BENCHMARK | ACT_SPEED_ONLY,
   },
   #ifdef WITH_BRAIN
   // --stdout keeps the brain client on, unlike the other actions that run no attack. --keyspace and
@@ -1675,6 +1696,16 @@ static bool vf_hash_mode (option_table_t *table, const option_id_t id, option_te
   if (table->value[id] < (u64) MODULE_HASH_MODES_MAXIMUM) return true;
 
   text_printf (text, "--hash-type must be lower than %d.", MODULE_HASH_MODES_MAXIMUM);
+
+  return false;
+}
+
+static bool sf_shooter_rp_gen (const option_table_t *table, MAYBE_UNUSED const option_id_t id, option_text_t *text)
+{
+  if (table->attack_mode == ATTACK_MODE_MULTI_HYBRID) return true;
+  if (option_given (table, OPT_RP_FILE) == false) return true;
+
+  text_printf (text, "Combining -r/--rules-file and -g/--rules-generate is not supported outside attack mode 13.");
 
   return false;
 }
@@ -2446,6 +2477,16 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_BACKEND_DEVICES:           count = (uo->backend_devices           != NULL);  *arg   = uo->backend_devices;                       break;
     case OPT_BACKEND_DEVICES_VIRTMULTI: count = (uo->backend_devices_virtmulti != BACKEND_DEVICES_VIRTMULTI); *value = uo->backend_devices_virtmulti; break;
     case OPT_BACKEND_DEVICES_VIRTHOST:  count = (uo->backend_devices_virthost  != BACKEND_DEVICES_VIRTHOST);  *value = uo->backend_devices_virthost;  break;
+    case OPT_BACKEND_DEVICES_KEEPFREE: count = (uo->backend_devices_keepfree != BACKEND_DEVICES_KEEPFREE); *value = uo->backend_devices_keepfree; break;
+    case OPT_WORKLOAD_PROFILE: count = uo->workload_profile_chgd || (uo->workload_profile != WORKLOAD_PROFILE); *value = uo->workload_profile; break;
+    case OPT_STATUS_RESTORE_SUB: count = uo->status_restore_sub; break;
+    case OPT_STAGE_PROFILE: count = uo->stage_profile; break;
+    case OPT_STAGE_PROFILE_JSON: count = uo->stage_profile_json; break;
+    case OPT_MULTI_HASH_MODES: count = uo->multi_hash_modes_chgd; *arg = uo->multi_hash_modes; break;
+    case OPT_CANDIDATE_MIN_UPPER: count = uo->candidate_min_upper != 0; *value = uo->candidate_min_upper; break;
+    case OPT_CANDIDATE_MIN_LOWER: count = uo->candidate_min_lower != 0; *value = uo->candidate_min_lower; break;
+    case OPT_CANDIDATE_MIN_DIGIT: count = uo->candidate_min_digit != 0; *value = uo->candidate_min_digit; break;
+    case OPT_CANDIDATE_MIN_SYMBOL: count = uo->candidate_min_symbol != 0; *value = uo->candidate_min_symbol; break;
     case OPT_BACKEND_IGNORE_CUDA:       count = (uo->backend_ignore_cuda       == true);                                                      break;
     case OPT_BACKEND_IGNORE_HIP:        count = (uo->backend_ignore_hip        == true);                                                      break;
     #if defined (__APPLE__)
@@ -2568,6 +2609,7 @@ static u32 table_struct_given (const user_options_t *user_options, const option_
     case OPT_TASK_TIME_BREAKDOWN:       count = (uo->task_time_breakdown       == true);                                                      break;
     case OPT_STATUS_TIMER:              count = (uo->status_timer              != STATUS_TIMER);  *value = uo->status_timer;                  break;
     case OPT_STDOUT_FLAG:               count = (uo->stdout_flag               == true);                                                      break;
+    case OPT_STDOUT_AUTOHEX:             count = uo->stdout_autohex; break;
     case OPT_STDIN_COUNT:               count = ((uo->stdin_count_chgd == true) || (uo->stdin_count != STDIN_COUNT));  *value = uo->stdin_count;                           break;
     case OPT_STDIN_TIMEOUT_ABORT:       count = ((uo->stdin_timeout_abort_chgd == true) || (uo->stdin_timeout_abort != STDIN_TIMEOUT_ABORT));  *value = uo->stdin_timeout_abort;                   break;
     case OPT_STDIN_TIMEOUT_FLUSH:       count = ((uo->stdin_timeout_flush_chgd == true) || (uo->stdin_timeout_flush != STDIN_TIMEOUT_FLUSH));  *value = uo->stdin_timeout_flush;                   break;
@@ -2764,7 +2806,11 @@ static void table_parse_option (option_table_t *table, option_verdict_t *v, cons
 
   if ((rule->type == OPTION_TYPE_U32) || (rule->type == OPTION_TYPE_U64))
   {
-    if (hc_string_is_digit (given->arg) == false)
+    int named_mode = 0;
+
+    const bool named = (id == OPT_HASH_MODE) && (shooter_mdxfind_hash_mode_parse (given->arg, &named_mode) == true);
+
+    if ((hc_string_is_digit (given->arg) == false) && (named == false))
     {
       text_printf (&text, "--%s takes a number, '%s' is not one.", option_name (table, id), given->arg);
 
@@ -2775,7 +2821,7 @@ static void table_parse_option (option_table_t *table, option_verdict_t *v, cons
 
     errno = 0;
 
-    const u64 value = (u64) strtoull (given->arg, NULL, 10);
+    const u64 value = named ? (u64) named_mode : (u64) strtoull (given->arg, NULL, 10);
 
     const bool overflow = (errno == ERANGE);
 

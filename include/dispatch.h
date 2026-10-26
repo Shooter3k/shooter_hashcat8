@@ -24,4 +24,6 @@
 
 HC_THREAD_FUNC thread_calc (void *p);
 
+int attack13_mask_append (const mask_ctx_t *mask_ctx, const attack13_stage_t *stage, u64 mask_idx, char *candidate, int *candidate_len);
+
 #endif // HC_DISPATCH_H

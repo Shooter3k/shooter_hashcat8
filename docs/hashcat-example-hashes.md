@@ -837,6 +837,8 @@ All manual changes will be overwritten!
 | [`75000`](/src/modules/module_75000.c) | `bcrypt $2*$, Blowfish (Unix) [Bridged: FPGA]` | <sup>  [p](/OpenCL/m75000-pure.cl) </sup> | [:white_check_mark:](/tools/test_modules/m75000.py) | `$2a$05$MBCzKhG1KhezLh.0LRa0Kuw12nLJtpHy6DIaU.JAnqJUDYspHC.Ou` |
 | [`79000`](/src/modules/module_79000.c) | `bcrypt $2*$, Blowfish (Unix) [Bridged: FPGA fleet sim]` | <sup>  [p](/OpenCL/m79000-pure.cl) </sup> | :x: | `$2a$05$MBCzKhG1KhezLh.0LRa0Kuw12nLJtpHy6DIaU.JAnqJUDYspHC.Ou` |
 | [`99999`](/src/modules/module_99999.c) | `Plaintext` | <sup>  [a0o](/OpenCL/m00900_a0-optimized.cl),&nbsp;[a1o](/OpenCL/m00900_a1-optimized.cl),&nbsp;[a3o](/OpenCL/m00900_a3-optimized.cl),&nbsp;[recipe](/docs/hashcat-hash-recipe.md) </sup> | [:white_check_mark:](/tools/test_modules/m99999.py) | `hashcat` |
+| [`401`](/src/modules/module_00401.c) | `phpass(md5($pass))` | <sup>  [p](/OpenCL/m00401-pure.cl) </sup> | [:white_check_mark:](/tools/test_modules/m00401.pm) | `$H$9ZtU3uM7Twc8X53ImNRhaec4b3QHJ91` |
+| [`29980`](/src/modules/module_29980.c) | `gost-yescrypt ($gy$j9T$) [GPU/private]`[^shooter-52] | <sup>  [p](/OpenCL/m29980-pure.cl) </sup> | :x: | `$gy$j9T$uUiI.N7T3Tz6d3pvC.pnB0$If1AACG./CCB6LPJ/dZBgxzkRCBEvheOmpOcvxfYK36` |
 
 [^1]: Example password: `HASHCAT`
 [^2]: Module usage notice: `rounds=[# of iterations] is optional here, after signature, e.g. $5$rounds=5000`

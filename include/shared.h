@@ -75,6 +75,7 @@ HC_API const char *stroptitype (const u32 opti_type);
 HC_PLUGIN_API u32 previous_power_of_two (const u32 x);
 HC_PLUGIN_API u32 next_power_of_two (const u32 x);
 
+HC_API int hash_mode_to_string (const int hash_mode, char *out_buf, const size_t out_size);
 // A percentage on its way to a two decimal print, held off 0 and 100 until the fraction gets there.
 
 HC_API double hc_percent_display (const double percent);

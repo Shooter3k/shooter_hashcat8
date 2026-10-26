@@ -11,6 +11,7 @@
 #include "shared.h"
 #include "path.h"
 #include "folder.h"
+#include "thread.h"
 #include "rp.h"
 #include "mpsp.h"
 #include "wordlist.h"
@@ -197,6 +198,24 @@ static void generic_thread_term (hashcat_ctx_t *hashcat_ctx, generic_ctx_t *gene
   generic_thread_error (hashcat_ctx, &generic_ctx->thread_ctx[device_id]);
 }
 
+typedef struct generic_thread_term_param
+{
+  hashcat_ctx_t *hashcat_ctx;
+  generic_ctx_t *generic_ctx;
+  int            device_id;
+
+} generic_thread_term_param_t;
+
+#if defined (_WIN)
+static DWORD WINAPI generic_thread_term_worker (void *p)
+{
+  generic_thread_term_param_t *param = (generic_thread_term_param_t *) p;
+
+  generic_thread_term (param->hashcat_ctx, param->generic_ctx, param->device_id);
+
+  return 0;
+}
+#endif
 // The device engine's answer: a base word and the cell that extends it. One call stands for a whole inner
 // loop, so the feed's own position advances by il_cnt rather than by one.
 
@@ -317,7 +336,9 @@ int generic_global_explain (hashcat_ctx_t *hashcat_ctx, const generic_role_t rol
 // attack runs on do. An instance opened only to count one file does not, because the wordlist reader
 // asks for one of those per round and the plugin already reports the counting itself.
 
-static int generic_instance_init (hashcat_ctx_t *hashcat_ctx, generic_ctx_t *generic_ctx, const bool announce)
+#include "generic_shooter.h"
+
+static int generic_instance_init (hashcat_ctx_t *hashcat_ctx, generic_ctx_t *generic_ctx, const bool announce, const bool init_threads)
 {
   backend_ctx_t   *backend_ctx   = hashcat_ctx->backend_ctx;
   folder_config_t *folder_config = hashcat_ctx->folder_config;
@@ -328,7 +349,12 @@ static int generic_instance_init (hashcat_ctx_t *hashcat_ctx, generic_ctx_t *gen
    * dynloader
    */
 
-  generic_ctx->dynlib_filename = generic_resolve (folder_config, generic_ctx->plugin_name, NULL);
+  const char *plugin_name = generic_ctx->plugin_name;
+
+  if (generic_shooter_pcfg (generic_ctx) == true) plugin_name = "shooter_pcfg";
+  if (generic_shooter_wordlist (generic_ctx) == true) plugin_name = "shooter_wordlist";
+
+  generic_ctx->dynlib_filename = generic_resolve (folder_config, plugin_name, NULL);
 
   // A feed built against another plugin interface is not loaded at all, see hc_dlplugin_abi (). A
   // name without a directory is one the loader looks up along its own search path, which a read of
@@ -811,17 +837,20 @@ static int generic_instance_init (hashcat_ctx_t *hashcat_ctx, generic_ctx_t *gen
 
   if (generic_ctx->keyspace == GENERIC_KEYSPACE_ERROR_U128) return -1;
 
-
-  for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+  if (init_threads == true)
   {
-    hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
+    for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+    {
+      hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
 
-    if (device_param->skipped == true) continue;
-    if (device_param->skipped_warning == true) continue;
+      if (device_param->skipped == true) continue;
+      if (device_param->skipped_warning == true) continue;
 
-    if (generic_thread_init (hashcat_ctx, generic_ctx, device_param->device_id) == false) return -1;
+      if (generic_thread_init (hashcat_ctx, generic_ctx, device_param->device_id) == false) return -1;
+      generic_ctx->thread_inited[device_param->device_id] = true;
+    }
 
-    generic_ctx->thread_inited[device_param->device_id] = true;
+    generic_ctx->threads_initialized = true;
   }
 
   // global_keyspace () and thread_init () are inside the block too. A feed that reports its keyspace
@@ -855,19 +884,71 @@ static void generic_instance_destroy (hashcat_ctx_t *hashcat_ctx, generic_ctx_t 
 
   if (generic_ctx->enabled == false) return;
 
-  // Closed for every device it was opened for, whatever that device's skip flags say now. A device
-  // refused in backend_session_begin () is marked skipped after this feed started its threads, and
-  // reading the flags here walks past those threads and leaves them running into the free below.
+  // The bundled wordlist feed gives every GPU its own read-only file view and offset. After a large
+  // dictionary has been fully traversed, Windows can spend hundreds of milliseconds releasing each
+  // populated view. They are independent, so releasing twelve views serially needlessly multiplies
+  // end-of-job latency. Keep arbitrary third-party feed callbacks serial because their thread_term
+  // implementations are not required to be thread-safe.
 
-  for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+  if (generic_ctx->thread_inited != NULL)
   {
-    hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
+    #if defined (_WIN)
+    const bool parallel_term = (generic_ctx->plugin_name != NULL) && (strcmp (generic_ctx->plugin_name, "wordlist") == 0);
 
-    if (generic_ctx->thread_inited[device_param->device_id] == false) continue;
+    if (parallel_term == true)
+    {
+      generic_thread_term_param_t *params  = (generic_thread_term_param_t *) hccalloc (backend_ctx->backend_devices_cnt, sizeof (generic_thread_term_param_t));
+      hc_thread_t                 *threads = (hc_thread_t *)                 hccalloc (backend_ctx->backend_devices_cnt, sizeof (hc_thread_t));
 
-    generic_thread_term (hashcat_ctx, generic_ctx, device_param->device_id);
+      int threads_created = 0;
 
-    generic_ctx->thread_inited[device_param->device_id] = false;
+      for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+      {
+        hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
+
+        if (generic_ctx->thread_inited[device_param->device_id] == false) continue;
+
+        generic_thread_term_param_t *param = &params[threads_created];
+
+        param->hashcat_ctx = hashcat_ctx;
+        param->generic_ctx = generic_ctx;
+        param->device_id   = device_param->device_id;
+
+        hc_thread_create (threads[threads_created], generic_thread_term_worker, param);
+
+        if (threads[threads_created] == NULL)
+        {
+          generic_thread_term (hashcat_ctx, generic_ctx, device_param->device_id);
+          generic_ctx->thread_inited[device_param->device_id] = false;
+
+          continue;
+        }
+
+        generic_ctx->thread_inited[device_param->device_id] = false;
+
+        threads_created++;
+      }
+
+      hc_thread_wait (threads_created, threads);
+
+      for (int thread_idx = 0; thread_idx < threads_created; thread_idx++) hc_thread_detach (threads[thread_idx]);
+
+      hcfree (threads);
+      hcfree (params);
+    }
+    else
+    #endif
+    {
+      for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+      {
+        hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
+
+        if (generic_ctx->thread_inited[device_param->device_id] == false) continue;
+
+        generic_thread_term (hashcat_ctx, generic_ctx, device_param->device_id);
+        generic_ctx->thread_inited[device_param->device_id] = false;
+      }
+    }
   }
 
   hcfree (generic_ctx->thread_inited);
@@ -910,9 +991,40 @@ static int generic_instance_open (hashcat_ctx_t *hashcat_ctx, const generic_role
 
   generic_ctx->workv_owned = true;
 
-  const int rc = generic_instance_init (hashcat_ctx, generic_ctx, true);
+  const int rc = generic_instance_init (hashcat_ctx, generic_ctx, true, true);
 
   return rc;
+}
+
+int generic_wordlist_keyspace (hashcat_ctx_t *hashcat_ctx, const char *path, u64 *keyspace)
+{
+  generic_ctx_t generic_ctx;
+
+  memset (&generic_ctx, 0, sizeof (generic_ctx));
+
+  char *workv[2] = { "wordlist", (char *) path };
+
+  generic_ctx.workc = 2;
+  generic_ctx.workv = workv;
+
+  // global_keyspace initializes and releases thread zero while it loads/builds the seek database.
+  // A keyspace-only query never reads candidates, so opening another reader for every GPU and then
+  // immediately closing all of them is pure startup overhead.
+
+  if (generic_instance_init (hashcat_ctx, &generic_ctx, false, false) == -1) return -1;
+
+  keyspace[0] = generic_ctx.keyspace;
+
+  generic_instance_destroy (hashcat_ctx, &generic_ctx);
+
+  if (keyspace[0] == GENERIC_KEYSPACE_UNKNOWN)
+  {
+    event_log_error (hashcat_ctx, "%s: feed cannot report a keyspace.", path);
+
+    return -1;
+  }
+
+  return 0;
 }
 
 // Open the base word instance over one path, replacing whatever it held before.
@@ -1115,7 +1227,7 @@ int generic_ctx_base_round (hashcat_ctx_t *hashcat_ctx, const char *path)
 
   generic_ctx->workv_owned = true;
 
-  const int rc = generic_instance_init (hashcat_ctx, generic_ctx, false);
+  const int rc = generic_instance_init (hashcat_ctx, generic_ctx, false, true);
 
   return rc;
 }
@@ -1131,6 +1243,41 @@ int generic_ctx_base_round (hashcat_ctx_t *hashcat_ctx, const char *path)
 void generic_ctx_base_close (hashcat_ctx_t *hashcat_ctx)
 {
   generic_instance_destroy (hashcat_ctx, &hashcat_ctx->generic_ctx[GENERIC_ROLE_BASE]);
+}
+
+void generic_ctx_base_round_close (hashcat_ctx_t *hashcat_ctx)
+{
+  generic_ctx_base_close (hashcat_ctx);
+}
+
+bool generic_ctx_wordlists_active (const hashcat_ctx_t *hashcat_ctx)
+{
+  for (int role = 0; role < GENERIC_ROLE_CNT; role++)
+  {
+    const generic_ctx_t *generic_ctx = &hashcat_ctx->generic_ctx[role];
+
+    if (generic_ctx->enabled == false) continue;
+    if (generic_ctx->plugin_name == NULL) continue;
+    if (strcmp (generic_ctx->plugin_name, "wordlist") != 0) continue;
+
+    return true;
+  }
+
+  return false;
+}
+
+void generic_ctx_wordlists_destroy (hashcat_ctx_t *hashcat_ctx)
+{
+  for (int role = 0; role < GENERIC_ROLE_CNT; role++)
+  {
+    generic_ctx_t *generic_ctx = &hashcat_ctx->generic_ctx[role];
+
+    if (generic_ctx->enabled == false) continue;
+    if (generic_ctx->plugin_name == NULL) continue;
+    if (strcmp (generic_ctx->plugin_name, "wordlist") != 0) continue;
+
+    generic_instance_destroy (hashcat_ctx, generic_ctx);
+  }
 }
 
 // Read and throw away the first count base words, so that a source which cannot be seeked still
@@ -1218,7 +1365,12 @@ int generic_ctx_base_discard (hashcat_ctx_t *hashcat_ctx, const int device_id, c
 
 static bool generic_amp_is_wordlist (const hashcat_ctx_t *hashcat_ctx)
 {
-  const user_options_t *user_options = hashcat_ctx->user_options;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  if (user_options_extra->whole_candidate_rules == true) return false;
+
+  if (user_options->attack_mode == ATTACK_MODE_COMBI) return true;
 
   // The wordlist amplifies rather than being the base word source. That is a mask that ends in ?w
   // under a pure kernel, and a ?q, and base_source and hybrid_q are where those two were settled.
@@ -1780,6 +1932,35 @@ int generic_ctx_init (hashcat_ctx_t *hashcat_ctx)
   // Both are created whatever base_source says, because the count is wanted even when the wordlist
   // reader is the one doing the reading.
 
+  if (user_options->attack_mode == ATTACK_MODE_COMBI)
+  {
+    const int dicts_cnt = user_options_extra->hc_workc;
+
+    for (int i = 0; i < dicts_cnt; i++)
+    {
+      // at this point we know the file actually exists
+
+      if (hc_path_is_file (user_options_extra->hc_workv[i]) == false)
+      {
+        event_log_error (hashcat_ctx, "%s: Not a regular file.", user_options_extra->hc_workv[i]);
+
+        return -1;
+      }
+    }
+
+    if (user_options_extra->whole_candidate_rules == false)
+    {
+      if (dicts_cnt == 2)
+      {
+        if (generic_instance_open (hashcat_ctx, GENERIC_ROLE_BASE, 0, 1) == -1) return -1;
+      }
+
+      if (generic_instance_open (hashcat_ctx, GENERIC_ROLE_AMP, dicts_cnt - 1, dicts_cnt) == -1) return -1;
+    }
+
+    return 0;
+  }
+
   if (generic_amp_is_wordlist (hashcat_ctx) == true)
   {
     // -a 7 under the pure kernel names its mask first and its dictionary second, and so does -a 12
@@ -1809,7 +1990,7 @@ int generic_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
     generic_ctx->workv_owned = true;
 
-    const int rc = generic_instance_init (hashcat_ctx, generic_ctx, true);
+    const int rc = generic_instance_init (hashcat_ctx, generic_ctx, true, true);
 
     return rc;
   }
@@ -1830,7 +2011,7 @@ int generic_ctx_init (hashcat_ctx_t *hashcat_ctx)
     generic_ctx->workc = user_options_extra->hc_workc;
     generic_ctx->workv = user_options_extra->hc_workv;
 
-    if (generic_instance_init (hashcat_ctx, generic_ctx, true) == -1) return -1;
+    if (generic_instance_init (hashcat_ctx, generic_ctx, true, true) == -1) return -1;
   }
   else
   {
@@ -1846,7 +2027,15 @@ int generic_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
     const bool hybrid_q = user_options_extra->hybrid_q;
 
-    if (user_options->attack_mode == ATTACK_MODE_HYBRID)
+    if (user_options->attack_mode == ATTACK_MODE_HYBRID1)
+    {
+      to--;
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_HYBRID2)
+    {
+      from++;
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_HYBRID)
     {
       from = 1;
       to   = user_options_extra->hc_workc - ((hybrid_q == true) ? 1 : 0);

@@ -460,7 +460,11 @@ void usage_big_print (hashcat_ctx_t *hashcat_ctx)
 
     for (int i = 0; i < usage_sort_cnt; i++)
     {
-      printf ("%7u | %-58s | %s", usage_sort_buf[i].hash_mode, usage_sort_buf[i].hash_name, strhashcategory (usage_sort_buf[i].hash_category));
+      char hash_mode_buf[16];
+
+      hash_mode_to_string (usage_sort_buf[i].hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+      printf ("%7s | %-58s | %s", hash_mode_buf, usage_sort_buf[i].hash_name, strhashcategory (usage_sort_buf[i].hash_category));
 
       fwrite (EOL, strlen (EOL), 1, stdout);
     }

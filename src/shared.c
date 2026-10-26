@@ -14,6 +14,8 @@
 #include <sys/resource.h>
 #endif
 #include "memory.h"
+#include "mdxfind_modes.h"
+#include <errno.h>
 #include "convert.h"
 #include "paw64.h"
 #include "timer.h"
@@ -21,6 +23,15 @@
 #include <stdarg.h>
 #include <inttypes.h>
 
+int hash_mode_to_string (const int hash_mode, char *out_buf, const size_t out_size)
+{
+  if (MDXFIND_HASH_MODE_IS_NAMED (hash_mode))
+  {
+    return snprintf (out_buf, out_size, "e%d", MDXFIND_HASH_MODE_TO_ID (hash_mode));
+  }
+
+  return snprintf (out_buf, out_size, "%d", hash_mode);
+}
 static const char *const OPTI_STR_OPTIMIZED_KERNEL     = "Optimized-Kernel";
 static const char *const OPTI_STR_ZERO_BYTE            = "Zero-Byte";
 static const char *const OPTI_STR_PRECOMPUTE_INIT      = "Precompute-Init";

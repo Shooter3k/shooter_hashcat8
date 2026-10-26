@@ -304,7 +304,7 @@ endif
 ifeq ($(PRODUCTION),1)
 VERSION_TAG             := $(PRODUCTION_VERSION)
 else
-VERSION_TAG             := $(shell git describe --tags --dirty=+ || echo $(PRODUCTION_VERSION))
+VERSION_TAG             := $(shell (git describe --tags --dirty=+ || echo $(PRODUCTION_VERSION)) | sed -E 's/^v[0-9]+\.[0-9]+\.[0-9]+(-shooter)?/$(SHOOTER_BASE_VERSION)/')
 endif # PRODUCTION
 
 # A Windows version resource is four numbers. VERSION_TAG is a git description, so the release is
@@ -1345,6 +1345,8 @@ $(FEEDS_DISABLE): ;
 TOOLS                   += $(wildcard tools/*hashcat.pl)
 TOOLS                   += $(wildcard tools/*hashcat.py)
 
+FUZZ_PARSER_BIN         := tools/fuzz/parser_fuzzer
+
 ##
 ## What a plugin that needs more than its own source says about itself
 ##
@@ -1515,7 +1517,7 @@ obj/%.$(1).o: src/%.c obj/arrangement
 	$$(CC_$(1)) $$(CCFLAGS) $$(CFLAGS_$(1)) $$(CFLAGS_CORE) $$(DEPFLAGS) -c -o $$@ $$< $$(CFLAGS_PIC_$(1))
 
 obj/combined.$(1).a: $$(CORE_OBJS_$(1))
-	$$(ARCHIVE_CLEAN_$(1))
+	$$(RM) -f $$@
 	$$(AR_$(1)) rcs $$@ $$(CORE_OBJS_$(1))
 
 endef
@@ -1727,13 +1729,23 @@ define BRIDGE_RULES
 
 BRIDGE_FLAGS_$(2)_$(1)  := $(BRIDGE_CFLAGS_$(2)) $(BRIDGE_CFLAGS_$(2)_$(1))
 
-bridges/$(2).$(PLUGIN_SUFFIX_$(1)): $$(BRIDGE_SRC_$(2)) $$(CORE_$(1)) $$(PLUGIN_RESOURCE_$(1)) obj/arrangement $(BRIDGE_DEPS_$(2)_$(1))
-	$$(call plugin_link,$(1),$$(BRIDGE_SRC_$(2)),,BRIDGE_INTERFACE_VERSION_CURRENT=$$(BRIDGE_INTERFACE_VERSION),BRIDGE_FLAGS_$(2)_$(1))
+bridges/$(2).$(PLUGIN_SUFFIX_$(1)): $$(BRIDGE_SRC_$(2)) $$(BRIDGE_SRC_$(2)_$(1)) $$(CORE_$(1)) $$(PLUGIN_RESOURCE_$(1)) obj/arrangement $(BRIDGE_DEPS_$(2)_$(1))
+	$$(call plugin_link,$(1),$$(BRIDGE_SRC_$(2)) $$(BRIDGE_SRC_$(2)_$(1)),,BRIDGE_INTERFACE_VERSION_CURRENT=$$(BRIDGE_INTERFACE_VERSION),BRIDGE_FLAGS_$(2)_$(1))
 
 endef
 
 $(foreach P,$(PLUGIN_PLATFORMS),$(foreach B,$(BRIDGES_ALL), \
   $(if $(BRIDGE_SKIP_$(B)_$(P)),,$(eval $(call BRIDGE_RULES,$(P),$(B))))))
+
+.PHONY: fuzz-parser fuzz-parser-run
+
+fuzz-parser: $(FUZZ_PARSER_BIN)
+
+$(FUZZ_PARSER_BIN): tools/fuzz/parser_fuzzer.c obj/combined.NATIVE.a
+	$(CC) $(CCFLAGS) $(CFLAGS_NATIVE) -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer $< obj/combined.NATIVE.a -o $@ $(filter-out -s,$(LFLAGS_NATIVE))
+
+fuzz-parser-run: fuzz-parser
+	$(FUZZ_PARSER_BIN) -max_total_time=60 -timeout=5 tools/fuzz/corpus/parser
 
 ##
 ## Targets: native compilation
@@ -1798,9 +1810,7 @@ clean:
 	$(RM) -f obj/arrangement
 	$(RM) -f obj/kernel_build
 	$(RM) -f *.dylib
-	$(RM) -f *.bin *.exe
-	$(RM) -f *.pid
-	$(RM) -f *.log
+	$(RM) -f hashcat.bin hashcat.exe
 	$(RM) -f *.su
 	$(RM) -f core
 	$(RM) -rf *.induct

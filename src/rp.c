@@ -10,9 +10,11 @@
 #include "event.h"
 #include "shared.h"
 #include "system.h"
+#include "memchr.h"
 #include "filehandling.h"
 #include "rp.h"
 #include "rp_cpu.h"
+#include "thread.h"
 #include "status_rc.h"
 #include "paw64.h"
 
@@ -305,39 +307,65 @@ bool is_hex_notation (const char *rule_buf, u32 rule_len, u32 rule_pos)
   return true;
 }
 
-// How many bytes the rule operand at this position occupies. More than one only when the bytes there
-// are a well formed UTF-8 sequence with every continuation byte present inside the rule, so a rule
-// holding raw bytes or a lone high byte keeps exactly the meaning it has today.
-//
-// The rule engine stays byte oriented. A multibyte operand is sugar for the byte operations a user
-// would otherwise write out by hand, one per byte, and it compiles to exactly those. That is what
-// keeps the host and the device in step: both run the same commands, including at the length limit,
-// where each byte is dropped or kept on its own just as three separate operations would be.
+u32 rule_utf8_char_len (const u8 *rule_buf, const u32 rule_len, const u32 rule_pos)
+{
+  if (rule_pos >= rule_len) return 0;
+
+  const u8 c0 = rule_buf[rule_pos];
+
+  if (c0 < 0x80) return 1;
+
+  if ((c0 >= 0xc2) && (c0 <= 0xdf))
+  {
+    if ((rule_pos + 2) > rule_len) return 1;
+
+    const u8 c1 = rule_buf[rule_pos + 1];
+
+    if ((c1 >= 0x80) && (c1 <= 0xbf)) return 2;
+
+    return 1;
+  }
+
+  if ((c0 >= 0xe0) && (c0 <= 0xef))
+  {
+    if ((rule_pos + 3) > rule_len) return 1;
+
+    const u8 c1 = rule_buf[rule_pos + 1];
+    const u8 c2 = rule_buf[rule_pos + 2];
+
+    if ((c2 < 0x80) || (c2 > 0xbf)) return 1;
+
+    if (c0 == 0xe0) return ((c1 >= 0xa0) && (c1 <= 0xbf)) ? 3 : 1;
+    if (c0 == 0xed) return ((c1 >= 0x80) && (c1 <= 0x9f)) ? 3 : 1;
+
+    return ((c1 >= 0x80) && (c1 <= 0xbf)) ? 3 : 1;
+  }
+
+  if ((c0 >= 0xf0) && (c0 <= 0xf4))
+  {
+    if ((rule_pos + 4) > rule_len) return 1;
+
+    const u8 c1 = rule_buf[rule_pos + 1];
+    const u8 c2 = rule_buf[rule_pos + 2];
+    const u8 c3 = rule_buf[rule_pos + 3];
+
+    if ((c2 < 0x80) || (c2 > 0xbf)) return 1;
+    if ((c3 < 0x80) || (c3 > 0xbf)) return 1;
+
+    if (c0 == 0xf0) return ((c1 >= 0x90) && (c1 <= 0xbf)) ? 4 : 1;
+    if (c0 == 0xf4) return ((c1 >= 0x80) && (c1 <= 0x8f)) ? 4 : 1;
+
+    return ((c1 >= 0x80) && (c1 <= 0xbf)) ? 4 : 1;
+  }
+
+  return 1;
+}
 
 u32 rule_utf8_len (const char *rule_buf, const u32 rule_len, const u32 rule_pos)
 {
-  // the operand of the last command in the rule is one byte past its end, and there is no operand
-  // there to measure
-
   if (rule_pos >= rule_len) return 1;
 
-  const u8 c = (u8) rule_buf[rule_pos];
-
-  u32 need = 0;
-
-  if      ((c & 0xe0) == 0xc0) need = 1;
-  else if ((c & 0xf0) == 0xe0) need = 2;
-  else if ((c & 0xf8) == 0xf0) need = 3;
-  else                         return 1;
-
-  if ((rule_pos + need) >= rule_len) return 1;
-
-  for (u32 i = 1; i <= need; i++)
-  {
-    if (((u8) rule_buf[rule_pos + i] & 0xc0) != 0x80) return 1;
-  }
-
-  return need + 1;
+  return rule_utf8_char_len ((const u8 *) rule_buf, rule_len, rule_pos);
 }
 
 // One byte of a rule, decoded the way _old_apply_rule () decodes the whole rule before reading it:
@@ -446,52 +474,49 @@ int cpu_rule_to_kernel_rule (char *rule_buf, u32 rule_len, kernel_rule_t *rule)
 
       case RULE_OP_MANGLE_APPEND:
       {
-        const u32 mb = rule_utf8_len (rule_buf, rule_len, rule_pos + 1);
+        const u32 utf8_len = rule_utf8_char_len ((const u8 *) rule_buf, rule_len, rule_pos + 1);
 
-        if (mb > 1)
+        if (utf8_len > 1)
         {
-          if ((rule_cnt + mb) > MAX_KERNEL_RULES) return -1;
+          if ((rule_cnt + utf8_len) > MAX_KERNEL_RULES) return -1;
 
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            rule->cmds[rule_cnt + i] = (RULE_OP_MANGLE_APPEND & 0xff) | ((rule_buf[rule_pos + 1 + i] & 0xff) << 8);
+            rule->cmds[rule_cnt + j] = RULE_OP_MANGLE_APPEND | ((rule_buf[rule_pos + 1 + j] & 0xff) << 8);
           }
 
-          rule_pos += mb;
-          rule_cnt += mb - 1;
-
-          break;
+          rule_pos += utf8_len;
+          rule_cnt += utf8_len - 1;
         }
-
-        SET_NAME (rule, rule_buf[rule_pos]);
-        SET_P0   (rule, rule_buf[rule_pos]);
+        else
+        {
+          SET_NAME (rule, rule_buf[rule_pos]);
+          SET_P0   (rule, rule_buf[rule_pos]);
+        }
         break;
       }
 
       case RULE_OP_MANGLE_PREPEND:
       {
-        const u32 mb = rule_utf8_len (rule_buf, rule_len, rule_pos + 1);
+        const u32 utf8_len = rule_utf8_char_len ((const u8 *) rule_buf, rule_len, rule_pos + 1);
 
-        if (mb > 1)
+        if (utf8_len > 1)
         {
-          if ((rule_cnt + mb) > MAX_KERNEL_RULES) return -1;
+          if ((rule_cnt + utf8_len) > MAX_KERNEL_RULES) return -1;
 
-          // each prepend puts its byte in front of the one before it, so the bytes go in backwards
-          // for the character to come out forwards
-
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            rule->cmds[rule_cnt + i] = (RULE_OP_MANGLE_PREPEND & 0xff) | ((rule_buf[rule_pos + mb - i] & 0xff) << 8);
+            rule->cmds[rule_cnt + j] = RULE_OP_MANGLE_PREPEND | ((rule_buf[rule_pos + utf8_len - j] & 0xff) << 8);
           }
 
-          rule_pos += mb;
-          rule_cnt += mb - 1;
-
-          break;
+          rule_pos += utf8_len;
+          rule_cnt += utf8_len - 1;
         }
-
-        SET_NAME (rule, rule_buf[rule_pos]);
-        SET_P0   (rule, rule_buf[rule_pos]);
+        else
+        {
+          SET_NAME (rule, rule_buf[rule_pos]);
+          SET_P0   (rule, rule_buf[rule_pos]);
+        }
         break;
       }
 
@@ -612,100 +637,100 @@ int cpu_rule_to_kernel_rule (char *rule_buf, u32 rule_len, kernel_rule_t *rule)
 
       case RULE_OP_MANGLE_INSERT:
       {
-        const u32 mb = rule_utf8_len (rule_buf, rule_len, rule_pos + 2);
+        if ((rule_pos + 1) >= rule_len) return -1;
 
-        if (mb > 1)
+        const int insert_pos = conv_ctoi (rule_buf[rule_pos + 1]);
+
+        if (insert_pos < 0) return -1;
+
+        const u32 utf8_len = rule_utf8_char_len ((const u8 *) rule_buf, rule_len, rule_pos + 2);
+
+        if (utf8_len > 1)
         {
-          if ((rule_cnt + mb) > MAX_KERNEL_RULES) return -1;
+          if ((rule_cnt + utf8_len) > MAX_KERNEL_RULES) return -1;
 
-          const int p0 = conv_ctoi (rule_buf[rule_pos + 1]);
-
-          if (p0 == -1) return -1;
-
-          // each byte goes one place further along than the one before it, so the character lands whole
-
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            rule->cmds[rule_cnt + i] = (RULE_OP_MANGLE_INSERT & 0xff)
-                                     | (((p0 + (int) i) & 0xff) << 8)
-                                     | ((rule_buf[rule_pos + 2 + i] & 0xff) << 16);
+            rule->cmds[rule_cnt + j] = RULE_OP_MANGLE_INSERT
+                                     | ((insert_pos & 0xff) << 8)
+                                     | ((rule_buf[rule_pos + 1 + utf8_len - j] & 0xff) << 16);
           }
 
-          rule_pos += mb + 1;
-          rule_cnt += mb - 1;
-
-          break;
+          rule_pos += utf8_len + 1;
+          rule_cnt += utf8_len - 1;
         }
-
-        SET_NAME    (rule, rule_buf[rule_pos]);
-        SET_P0_CONV (rule, rule_buf[rule_pos]);
-        SET_P1      (rule, rule_buf[rule_pos]);
+        else
+        {
+          SET_NAME    (rule, rule_buf[rule_pos]);
+          SET_P0_CONV (rule, rule_buf[rule_pos]);
+          SET_P1      (rule, rule_buf[rule_pos]);
+        }
         break;
       }
 
       case RULE_OP_MANGLE_INSERT_EVERY:
       {
-        const u32 mb = rule_utf8_len (rule_buf, rule_len, rule_pos + 2);
+        if ((rule_pos + 1) >= rule_len) return -1;
 
-        if (mb > 1)
+        const int insert_pos = conv_ctoi (rule_buf[rule_pos + 1]);
+
+        if (insert_pos < 0) return -1;
+
+        const u32 utf8_len = rule_utf8_char_len ((const u8 *) rule_buf, rule_len, rule_pos + 2);
+
+        if (utf8_len > 1)
         {
-          if ((rule_cnt + mb) > MAX_KERNEL_RULES) return -1;
+          if ((rule_cnt + utf8_len) > MAX_KERNEL_RULES) return -1;
 
-          const int p0 = conv_ctoi (rule_buf[rule_pos + 1]);
-
-          if (p0 == -1) return -1;
-
-          // the interval grows by one per byte, which is exactly what keeps the bytes together as the string grows under them
-
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            rule->cmds[rule_cnt + i] = (RULE_OP_MANGLE_INSERT_EVERY & 0xff)
-                                     | (((p0 + (int) i) & 0xff) << 8)
-                                     | ((rule_buf[rule_pos + 2 + i] & 0xff) << 16);
+            rule->cmds[rule_cnt + j] = RULE_OP_MANGLE_INSERT_EVERY
+                                     | (((insert_pos + j) & 0xff) << 8)
+                                     | ((rule_buf[rule_pos + 2 + j] & 0xff) << 16);
           }
 
-          rule_pos += mb + 1;
-          rule_cnt += mb - 1;
-
-          break;
+          rule_pos += utf8_len + 1;
+          rule_cnt += utf8_len - 1;
         }
-
-        SET_NAME    (rule, rule_buf[rule_pos]);
-        SET_P0_CONV (rule, rule_buf[rule_pos]);
-        SET_P1      (rule, rule_buf[rule_pos]);
+        else
+        {
+          SET_NAME    (rule, rule_buf[rule_pos]);
+          SET_P0_CONV (rule, rule_buf[rule_pos]);
+          SET_P1      (rule, rule_buf[rule_pos]);
+        }
         break;
       }
 
       case RULE_OP_MANGLE_OVERSTRIKE:
       {
-        const u32 mb = rule_utf8_len (rule_buf, rule_len, rule_pos + 2);
+        if ((rule_pos + 1) >= rule_len) return -1;
 
-        if (mb > 1)
+        const int overstrike_pos = conv_ctoi (rule_buf[rule_pos + 1]);
+
+        if (overstrike_pos < 0) return -1;
+
+        const u32 utf8_len = rule_utf8_char_len ((const u8 *) rule_buf, rule_len, rule_pos + 2);
+
+        if (utf8_len > 1)
         {
-          if ((rule_cnt + mb) > MAX_KERNEL_RULES) return -1;
+          if ((rule_cnt + utf8_len) > MAX_KERNEL_RULES) return -1;
 
-          const int p0 = conv_ctoi (rule_buf[rule_pos + 1]);
-
-          if (p0 == -1) return -1;
-
-          // consecutive positions, so a character of this many bytes replaces that many bytes
-
-          for (u32 i = 0; i < mb; i++)
+          for (u32 j = 0; j < utf8_len; j++)
           {
-            rule->cmds[rule_cnt + i] = (RULE_OP_MANGLE_OVERSTRIKE & 0xff)
-                                     | (((p0 + (int) i) & 0xff) << 8)
-                                     | ((rule_buf[rule_pos + 2 + i] & 0xff) << 16);
+            rule->cmds[rule_cnt + j] = RULE_OP_MANGLE_OVERSTRIKE
+                                     | (((overstrike_pos + j) & 0xff) << 8)
+                                     | ((rule_buf[rule_pos + 2 + j] & 0xff) << 16);
           }
 
-          rule_pos += mb + 1;
-          rule_cnt += mb - 1;
-
-          break;
+          rule_pos += utf8_len + 1;
+          rule_cnt += utf8_len - 1;
         }
-
-        SET_NAME    (rule, rule_buf[rule_pos]);
-        SET_P0_CONV (rule, rule_buf[rule_pos]);
-        SET_P1      (rule, rule_buf[rule_pos]);
+        else
+        {
+          SET_NAME    (rule, rule_buf[rule_pos]);
+          SET_P0_CONV (rule, rule_buf[rule_pos]);
+          SET_P1      (rule, rule_buf[rule_pos]);
+        }
         break;
       }
 
@@ -1254,6 +1279,463 @@ bool kernel_rules_has_noop (const kernel_rule_t *kernel_rules_buf, const u32 ker
   return false;
 }
 
+#define RULE_PARSE_PARALLEL_MINIMUM_BYTES   (1U << 24)
+#define RULE_PARSE_PARALLEL_BYTES_PER_THREAD (1U << 20)
+#define RULE_PARSE_PARALLEL_THREADS_MAX      64
+
+typedef enum rule_parse_parallel_result
+{
+  RULE_PARSE_PARALLEL_ERROR  = -1,
+  RULE_PARSE_PARALLEL_UNUSED =  0,
+  RULE_PARSE_PARALLEL_DONE   =  1,
+  RULE_PARSE_PARALLEL_REOPEN =  2
+
+} rule_parse_parallel_result_t;
+
+typedef enum rule_parse_status
+{
+  RULE_PARSE_STATUS_VALID = 0,
+  RULE_PARSE_STATUS_INVALID,
+  RULE_PARSE_STATUS_UNCONVERTIBLE
+
+} rule_parse_status_t;
+
+typedef struct rule_parse_parallel_thread_param
+{
+  const u8 *input;
+
+  size_t from;
+  size_t to;
+
+  u64 candidate_base;
+
+  u64 lines;
+  u64 candidates;
+  u64 valid_rules;
+  u64 invalid_rules;
+
+  kernel_rule_t *rules;
+  u8            *statuses;
+
+  bool parse;
+  bool valid_input;
+
+} rule_parse_parallel_thread_param_t;
+
+#if defined (_WIN)
+static HC_API_CALL DWORD rule_parse_parallel_thread (void *p)
+#else
+static HC_API_CALL void *rule_parse_parallel_thread (void *p)
+#endif
+{
+  rule_parse_parallel_thread_param_t *param = (rule_parse_parallel_thread_param_t *) p;
+
+  const u8 *input = param->input;
+
+  hc_memchr_t hc_memchr = hc_memchr_get ();
+
+  size_t pos = param->from;
+
+  u64 lines         = 0;
+  u64 candidates    = 0;
+  u64 valid_rules   = 0;
+  u64 invalid_rules = 0;
+
+  param->valid_input = true;
+
+  while (pos < param->to)
+  {
+    const size_t left = param->to - pos;
+    const size_t step = hc_memchr (input + pos, '\n', left);
+
+    size_t rule_len = step;
+
+    while ((rule_len > 0) && (input[pos + rule_len - 1] == '\r')) rule_len--;
+
+    if (rule_len >= HCBUFSIZ_LARGE)
+    {
+      param->valid_input = false;
+    }
+    else if ((rule_len > 0) && (input[pos] != '#'))
+    {
+      if (param->parse == true)
+      {
+        const u64 candidate_pos = param->candidate_base + candidates;
+
+        kernel_rule_t *rule = &param->rules[param->candidate_base + valid_rules];
+
+        char in[RP_PASSWORD_SIZE];
+        char out[RP_PASSWORD_SIZE];
+
+        memset (in,  0, sizeof (in));
+        memset (out, 0, sizeof (out));
+        memset (rule, 0, sizeof (*rule));
+
+        const int result = _old_apply_rule ((const char *) input + pos, (int) rule_len, in, 1, out);
+
+        if (result == -1)
+        {
+          param->statuses[candidate_pos] = RULE_PARSE_STATUS_INVALID;
+
+          invalid_rules++;
+        }
+        else if (cpu_rule_to_kernel_rule ((char *) input + pos, (u32) rule_len, rule) == -1)
+        {
+          param->statuses[candidate_pos] = RULE_PARSE_STATUS_UNCONVERTIBLE;
+
+          invalid_rules++;
+        }
+        else
+        {
+          valid_rules++;
+        }
+      }
+
+      candidates++;
+    }
+
+    lines++;
+
+    pos += step;
+
+    if ((pos < param->to) && (input[pos] == '\n')) pos++;
+  }
+
+  param->lines         = lines;
+  param->candidates    = candidates;
+  param->valid_rules   = valid_rules;
+  param->invalid_rules = invalid_rules;
+
+  return 0;
+}
+
+static void rule_parse_parallel_run_threads (hc_thread_t *threads, rule_parse_parallel_thread_param_t *params, const u32 threads_cnt)
+{
+  u32 threads_created = 0;
+
+  for (u32 thread_pos = 0; thread_pos < threads_cnt; thread_pos++)
+  {
+    hc_thread_t thread;
+
+    #if defined (_WIN)
+    hc_thread_create (thread, rule_parse_parallel_thread, &params[thread_pos]);
+
+    if (thread == NULL)
+    #else
+    if (hc_thread_create (thread, rule_parse_parallel_thread, &params[thread_pos]) != 0)
+    #endif
+    {
+      rule_parse_parallel_thread (&params[thread_pos]);
+    }
+    else
+    {
+      threads[threads_created++] = thread;
+    }
+  }
+
+  hc_thread_wait ((int) threads_created, threads);
+}
+
+static size_t rule_parse_parallel_minimum (void)
+{
+  const char *value = getenv ("HASHCAT_RULE_PARSE_PARALLEL_MIN");
+
+  if ((value != NULL) && (value[0] != 0))
+  {
+    char *end = NULL;
+
+    const unsigned long long parsed = strtoull (value, &end, 10);
+
+    if ((end != value) && (*end == 0) && (parsed >= 1) && (parsed <= SIZE_MAX))
+    {
+      return (size_t) parsed;
+    }
+  }
+
+  return RULE_PARSE_PARALLEL_MINIMUM_BYTES;
+}
+
+static void rule_parse_parallel_report
+(
+  hashcat_ctx_t *hashcat_ctx,
+  const char *rp_file,
+  const u8 *input,
+  const size_t input_sz,
+  const u8 *statuses
+)
+{
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (user_options->quiet == true) return;
+
+  char *rule_buf = (char *) hcmalloc (HCBUFSIZ_LARGE);
+
+  if (rule_buf == NULL) return;
+
+  hc_memchr_t hc_memchr = hc_memchr_get ();
+
+  size_t pos = 0;
+
+  u64 candidate_pos = 0;
+
+  u32 rule_line = 0;
+
+  while (pos < input_sz)
+  {
+    const size_t left = input_sz - pos;
+    const size_t step = hc_memchr (input + pos, '\n', left);
+
+    size_t rule_len = step;
+
+    while ((rule_len > 0) && (input[pos + rule_len - 1] == '\r')) rule_len--;
+
+    rule_line++;
+
+    if ((rule_len > 0) && (input[pos] != '#'))
+    {
+      const u8 status = statuses[candidate_pos++];
+
+      if (status != RULE_PARSE_STATUS_VALID)
+      {
+        memcpy (rule_buf, input + pos, rule_len);
+
+        rule_buf[rule_len] = 0;
+
+        if (status == RULE_PARSE_STATUS_INVALID)
+        {
+          event_log_warning (hashcat_ctx, "Skipping invalid or unsupported rule in file %s on line %u: %s", rp_file, rule_line, rule_buf);
+        }
+        else
+        {
+          event_log_warning (hashcat_ctx, "Cannot convert rule for use on OpenCL device in file %s on line %u: %s", rp_file, rule_line, rule_buf);
+        }
+      }
+    }
+
+    pos += step;
+
+    if ((pos < input_sz) && (input[pos] == '\n')) pos++;
+  }
+
+  hcfree (rule_buf);
+}
+
+static rule_parse_parallel_result_t kernel_rules_load_parallel
+(
+  hashcat_ctx_t *hashcat_ctx,
+  HCFILE *fp,
+  const char *rp_file,
+  kernel_rule_t **out_buf,
+  u32 *out_cnt
+)
+{
+  const char *disable = getenv ("HASHCAT_RULE_PARSE_PARALLEL_DISABLE");
+
+  if ((disable != NULL) && (disable[0] != 0) && (disable[0] != '0')) return RULE_PARSE_PARALLEL_UNUSED;
+
+  // Compressed rule files retain the original streaming loader. A plain file
+  // can be read once into an immutable buffer and split safely at line ends.
+
+  if (fp->pfp == NULL) return RULE_PARSE_PARALLEL_UNUSED;
+
+  struct stat st;
+
+  if (hc_fstat (fp, &st) == -1) return RULE_PARSE_PARALLEL_UNUSED;
+
+  const off_t input_off = hc_ftell (fp);
+
+  if ((input_off < 0) || (st.st_size < input_off)) return RULE_PARSE_PARALLEL_UNUSED;
+
+  const u64 input_sz64 = (u64) (st.st_size - input_off);
+
+  if ((input_sz64 < rule_parse_parallel_minimum ()) || (input_sz64 > SIZE_MAX)) return RULE_PARSE_PARALLEL_UNUSED;
+
+  const size_t input_sz = (size_t) input_sz64;
+
+  const u32 processors = (u32) hc_get_processor_count ();
+
+  u32 threads_cnt = processors;
+
+  threads_cnt = MIN (threads_cnt, RULE_PARSE_PARALLEL_THREADS_MAX);
+
+  const size_t threads_by_size = 1 + ((input_sz - 1) / RULE_PARSE_PARALLEL_BYTES_PER_THREAD);
+
+  threads_cnt = MIN (threads_cnt, (u32) MIN (threads_by_size, RULE_PARSE_PARALLEL_THREADS_MAX));
+
+  if (threads_cnt < 2) return RULE_PARSE_PARALLEL_UNUSED;
+
+  u8 *input = (u8 *) hcmalloc (input_sz);
+
+  if (input == NULL) return RULE_PARSE_PARALLEL_UNUSED;
+
+  const size_t nread = hc_fread (input, 1, input_sz, fp);
+
+  if (nread != input_sz)
+  {
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_REOPEN;
+  }
+
+  hc_thread_t *threads = (hc_thread_t *) hccalloc (threads_cnt, sizeof (hc_thread_t));
+
+  rule_parse_parallel_thread_param_t *params = (rule_parse_parallel_thread_param_t *) hccalloc (threads_cnt, sizeof (rule_parse_parallel_thread_param_t));
+
+  if ((threads == NULL) || (params == NULL))
+  {
+    hcfree (params);
+    hcfree (threads);
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_REOPEN;
+  }
+
+  hc_memchr_t hc_memchr = hc_memchr_get ();
+
+  params[0].from = 0;
+
+  for (u32 thread_pos = 1; thread_pos < threads_cnt; thread_pos++)
+  {
+    size_t from = (input_sz * thread_pos) / threads_cnt;
+
+    const size_t left = input_sz - from;
+    const size_t step = hc_memchr (input + from, '\n', left);
+
+    from += step;
+
+    if ((from < input_sz) && (input[from] == '\n')) from++;
+
+    params[thread_pos].from = from;
+  }
+
+  for (u32 thread_pos = 0; thread_pos < threads_cnt; thread_pos++)
+  {
+    rule_parse_parallel_thread_param_t *param = &params[thread_pos];
+
+    param->input = input;
+    param->to    = (thread_pos + 1 < threads_cnt) ? params[thread_pos + 1].from : input_sz;
+    param->parse = false;
+  }
+
+  rule_parse_parallel_run_threads (threads, params, threads_cnt);
+
+  u64 lines      = 0;
+  u64 candidates = 0;
+
+  bool valid_input = true;
+
+  for (u32 thread_pos = 0; thread_pos < threads_cnt; thread_pos++)
+  {
+    rule_parse_parallel_thread_param_t *param = &params[thread_pos];
+
+    if (param->valid_input == false) valid_input = false;
+
+    param->candidate_base = candidates;
+
+    lines      += param->lines;
+    candidates += param->candidates;
+  }
+
+  if (valid_input == false)
+  {
+    hcfree (params);
+    hcfree (threads);
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_REOPEN;
+  }
+
+  if (lines > UINT32_MAX)
+  {
+    event_log_error (hashcat_ctx, "Unsupported number of lines in rule file %s.", rp_file);
+
+    hcfree (params);
+    hcfree (threads);
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_ERROR;
+  }
+
+  if ((candidates > UINT32_MAX) || (candidates > (SIZE_MAX / sizeof (kernel_rule_t))))
+  {
+    event_log_error (hashcat_ctx, "Unsupported number of rules in rule file %s.", rp_file);
+
+    hcfree (params);
+    hcfree (threads);
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_ERROR;
+  }
+
+  if (candidates == 0)
+  {
+    hcfree (params);
+    hcfree (threads);
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_REOPEN;
+  }
+
+  kernel_rule_t *rules = (kernel_rule_t *) hccalloc ((size_t) candidates, sizeof (kernel_rule_t));
+  u8 *statuses         = (u8 *)            hccalloc ((size_t) candidates, sizeof (u8));
+
+  if ((rules == NULL) || (statuses == NULL))
+  {
+    hcfree (statuses);
+    hcfree (rules);
+    hcfree (params);
+    hcfree (threads);
+    hcfree (input);
+
+    return RULE_PARSE_PARALLEL_ERROR;
+  }
+
+  for (u32 thread_pos = 0; thread_pos < threads_cnt; thread_pos++)
+  {
+    rule_parse_parallel_thread_param_t *param = &params[thread_pos];
+
+    param->rules    = rules;
+    param->statuses = statuses;
+    param->parse    = true;
+  }
+
+  rule_parse_parallel_run_threads (threads, params, threads_cnt);
+
+  u64 valid_rules   = 0;
+  u64 invalid_rules = 0;
+
+  for (u32 thread_pos = 0; thread_pos < threads_cnt; thread_pos++)
+  {
+    rule_parse_parallel_thread_param_t *param = &params[thread_pos];
+
+    kernel_rule_t *src = &rules[param->candidate_base];
+    kernel_rule_t *dst = &rules[valid_rules];
+
+    if ((param->valid_rules > 0) && (src != dst))
+    {
+      memmove (dst, src, (size_t) param->valid_rules * sizeof (kernel_rule_t));
+    }
+
+    valid_rules   += param->valid_rules;
+    invalid_rules += param->invalid_rules;
+  }
+
+  if (invalid_rules > 0)
+  {
+    rule_parse_parallel_report (hashcat_ctx, rp_file, input, input_sz, statuses);
+  }
+
+  hcfree (statuses);
+  hcfree (params);
+  hcfree (threads);
+  hcfree (input);
+
+  *out_buf = rules;
+  *out_cnt = (u32) valid_rules;
+
+  return RULE_PARSE_PARALLEL_DONE;
+}
+
 int kernel_rules_load (hashcat_ctx_t *hashcat_ctx, kernel_rule_t **out_buf, u32 *out_cnt)
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
@@ -1273,7 +1755,7 @@ int kernel_rules_load (hashcat_ctx_t *hashcat_ctx, kernel_rule_t **out_buf, u32 
     all_kernel_rules_buf = (kernel_rule_t **) hccalloc (user_options->rp_files_cnt, sizeof (kernel_rule_t *));
   }
 
-  char *rule_buf = (char *) hcmalloc (HCBUFSIZ_LARGE);
+  char *rule_buf = NULL;
 
   u32 rule_len = 0;
 
@@ -1308,9 +1790,101 @@ int kernel_rules_load (hashcat_ctx_t *hashcat_ctx, kernel_rule_t **out_buf, u32 
       return -1;
     }
 
+    const rule_parse_parallel_result_t parallel_result = kernel_rules_load_parallel
+    (
+      hashcat_ctx,
+      &fp,
+      rp_file,
+      &kernel_rules_buf,
+      &kernel_rules_cnt
+    );
+
+    if (parallel_result == RULE_PARSE_PARALLEL_DONE)
+    {
+      hc_fclose (&fp);
+
+      all_kernel_rules_cnt[i] = kernel_rules_cnt;
+      all_kernel_rules_buf[i] = kernel_rules_buf;
+
+      continue;
+    }
+
+    if (parallel_result == RULE_PARSE_PARALLEL_ERROR)
+    {
+      hc_fclose (&fp);
+
+      for (u32 j = 0; j < i; j++)
+      {
+        hcfree (all_kernel_rules_buf[j]);
+      }
+
+      hcfree (all_kernel_rules_cnt);
+      hcfree (all_kernel_rules_buf);
+
+      hcfree (rule_buf);
+
+      return -1;
+    }
+
+    if (parallel_result == RULE_PARSE_PARALLEL_REOPEN)
+    {
+      hc_fclose (&fp);
+
+      if (hc_fopen (&fp, rp_file, "rb") == false)
+      {
+        event_log_error (hashcat_ctx, "%s: %s", rp_file, strerror (errno));
+
+        for (u32 j = 0; j < i; j++)
+        {
+          hcfree (all_kernel_rules_buf[j]);
+        }
+
+        hcfree (all_kernel_rules_cnt);
+        hcfree (all_kernel_rules_buf);
+
+        hcfree (rule_buf);
+
+        return -1;
+      }
+    }
+
+    if (rule_buf == NULL)
+    {
+      rule_buf = (char *) hcmalloc (HCBUFSIZ_LARGE);
+
+      if (rule_buf == NULL)
+      {
+        hc_fclose (&fp);
+
+        for (u32 j = 0; j < i; j++)
+        {
+          hcfree (all_kernel_rules_buf[j]);
+        }
+
+        hcfree (all_kernel_rules_cnt);
+        hcfree (all_kernel_rules_buf);
+
+        return -1;
+      }
+    }
+
     while (!hc_feof (&fp))
     {
       rule_len = (u32) fgetl (&fp, rule_buf, HCBUFSIZ_LARGE);
+
+      if ((rule_line == 0) && (rule_len >= 3))
+      {
+        const u8 *rule_ptr = (const u8 *) rule_buf;
+
+        if ((rule_ptr[0] == 0xef) && (rule_ptr[1] == 0xbb) && (rule_ptr[2] == 0xbf))
+        {
+          rule_len -= 3;
+
+          memmove (rule_buf, rule_buf + 3, rule_len);
+
+          rule_buf[rule_len] = 0;
+        }
+      }
 
       if (rule_line == (u32) -1)
       {
@@ -1345,13 +1919,26 @@ int kernel_rules_load (hashcat_ctx_t *hashcat_ctx, kernel_rule_t **out_buf, u32 
       {
         const u32 kernel_rules_avail_old = kernel_rules_avail;
 
-        u32 kernel_rules_incr = kernel_rules_avail / 2;
+        if (kernel_rules_avail == 0)
+        {
+          kernel_rules_avail = INCR_RULES;
+        }
+        else if (kernel_rules_avail <= (UINT32_MAX / 2))
+        {
+          kernel_rules_avail *= 2;
+        }
+        else
+        {
+          kernel_rules_avail = UINT32_MAX;
+        }
 
-        kernel_rules_incr = MAX (kernel_rules_incr, INCR_RULES);
+        bool allocation_overflow = false;
 
-        kernel_rules_avail += kernel_rules_incr;
+        #if SIZE_MAX < UINT64_MAX
+        allocation_overflow = ((u64) kernel_rules_avail * sizeof (kernel_rule_t)) > SIZE_MAX;
+        #endif
 
-        if (kernel_rules_avail < kernel_rules_avail_old) // u32 overflow
+        if ((kernel_rules_avail <= kernel_rules_avail_old) || (allocation_overflow == true))
         {
           event_log_error (hashcat_ctx, "Unsupported number of rules in rule file %s.", rp_file);
 

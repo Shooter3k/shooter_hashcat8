@@ -11,6 +11,7 @@
 #include "logfile.h"
 #include "interface.h"
 #include "shared.h"
+#include "mdxfind_modes.h"
 #include "path.h"
 #include "filehandling.h"
 #include "usage.h"
@@ -19,6 +20,7 @@
 #include "outfile.h"
 #include "rp.h"
 #include "rp_cpu.h"
+#include "candidate_policy.h"
 #include "terminal.h"
 
 #include "feed_ctx.h"
@@ -34,6 +36,305 @@
 #endif
 
 static char *const SEPARATOR = ":";
+
+static bool mdxfind_hash_mode_parse (const char *value, int *hash_mode)
+{
+  // Keep the public eN spelling while translating to an unused internal range.
+  if ((value[0] != 'e') && (value[0] != 'E')) return false;
+
+  u32 mdxfind_id = 0;
+
+  const char *p = value + 1;
+
+  if ((*p < '0') || (*p > '9')) return false;
+
+  while ((*p >= '0') && (*p <= '9'))
+  {
+    mdxfind_id = (mdxfind_id * 10) + (u32) (*p - '0');
+
+    if (mdxfind_id > 1001) return false;
+
+    p++;
+  }
+
+  if ((*p != 0) || (mdxfind_id < 1) || (mdxfind_id > 1001)) return false;
+
+  if (hash_mode != NULL) *hash_mode = MDXFIND_HASH_MODE_FROM_ID (mdxfind_id);
+
+  return true;
+}
+
+#define MULTI_HASH_MODES_MAX 4096
+
+static bool single_hash_mode_parse (const char *value, int *hash_mode)
+{
+  int parsed = 0;
+
+  if (mdxfind_hash_mode_parse (value, &parsed) == false)
+  {
+    if (hc_string_is_digit (value) == false) return false;
+
+    const u64 native_mode = hc_strtoull (value, NULL, 10);
+
+    if (native_mode >= MODULE_HASH_MODES_MAXIMUM) return false;
+
+    parsed = (int) native_mode;
+  }
+
+  // mdxfind e426 is deliberately a counter/throughput evaluation mode.  It has no
+  // digest function and therefore cannot participate in a cracking mode list.
+
+  if (parsed == MDXFIND_HASH_MODE_FROM_ID (426)) return false;
+  if (parsed == SHOOTER_MULTI_HASH_SHARED_MODE) return false;
+
+  if (hash_mode != NULL) *hash_mode = parsed;
+
+  return true;
+}
+
+static bool multi_hash_modes_parse (const char *value, int **out_modes, u32 *out_cnt)
+{
+  if ((value == NULL) || (value[0] == 0)) return false;
+
+  const size_t value_len = strlen (value);
+
+  if ((value[0] == ',') || (value[value_len - 1] == ',') || (strstr (value, ",,") != NULL)) return false;
+
+  int *modes = (int *) hccalloc (MULTI_HASH_MODES_MAX, sizeof (int));
+  u32 modes_cnt = 0;
+
+  char *copy = hcstrdup (value);
+  char *saveptr = NULL;
+
+  for (char *item = strtok_r (copy, ",", &saveptr); item != NULL; item = strtok_r (NULL, ",", &saveptr))
+  {
+    if (item[0] == 0) goto fail;
+
+    char *dash = strchr (item, '-');
+
+    int first = 0;
+    int last  = 0;
+
+    if (dash == NULL)
+    {
+      if (single_hash_mode_parse (item, &first) == false) goto fail;
+
+      last = first;
+    }
+    else
+    {
+      if (strchr (dash + 1, '-') != NULL) goto fail;
+
+      *dash = 0;
+
+      const char *right = dash + 1;
+
+      if ((item[0] == 0) || (right[0] == 0)) goto fail;
+
+      const bool first_mdxfind = ((item[0] == 'e') || (item[0] == 'E'));
+      const bool last_mdxfind  = ((right[0] == 'e') || (right[0] == 'E'));
+
+      if (first_mdxfind != last_mdxfind) goto fail;
+
+      if (single_hash_mode_parse (item,  &first) == false) goto fail;
+      if (single_hash_mode_parse (right, &last)  == false) goto fail;
+
+      if (last < first) goto fail;
+    }
+
+    for (int mode = first; mode <= last; mode++)
+    {
+      if (mode == MDXFIND_HASH_MODE_FROM_ID (426)) goto fail;
+
+      bool duplicate = false;
+
+      for (u32 i = 0; i < modes_cnt; i++)
+      {
+        if (modes[i] == mode)
+        {
+          duplicate = true;
+
+          break;
+        }
+      }
+
+      if (duplicate == false)
+      {
+        if (modes_cnt == MULTI_HASH_MODES_MAX) goto fail;
+
+        modes[modes_cnt++] = mode;
+      }
+    }
+  }
+
+  hcfree (copy);
+
+  if (modes_cnt == 0)
+  {
+    hcfree (modes);
+
+    return false;
+  }
+
+  if (out_modes != NULL)
+  {
+    *out_modes = modes;
+  }
+  else
+  {
+    hcfree (modes);
+  }
+
+  if (out_cnt != NULL) *out_cnt = modes_cnt;
+
+  return true;
+
+fail:
+  hcfree (copy);
+  hcfree (modes);
+
+  return false;
+}
+
+enum multi_hash_shared_family
+{
+  MULTI_HASH_SHARED_MD5    = 1u << 0,
+  MULTI_HASH_SHARED_MD4    = 1u << 1,
+  MULTI_HASH_SHARED_SHA1   = 1u << 2,
+  MULTI_HASH_SHARED_SHA256 = 1u << 3,
+  MULTI_HASH_SHARED_SHA512 = 1u << 4,
+  MULTI_HASH_SHARED_NTLM   = 1u << 5,
+  MULTI_HASH_SHARED_MD5_UTF16LE    = 1u << 6,
+  MULTI_HASH_SHARED_SHA1_UTF16LE   = 1u << 7,
+  MULTI_HASH_SHARED_SHA256_UTF16LE = 1u << 8,
+  MULTI_HASH_SHARED_SHA512_UTF16LE = 1u << 9,
+  MULTI_HASH_SHARED_MD5_MD5        = 1u << 10,
+  MULTI_HASH_SHARED_MD5_MD5_MD5    = 1u << 11,
+  MULTI_HASH_SHARED_MD5_UC_MD5     = 1u << 12,
+  MULTI_HASH_SHARED_MD5_SHA1       = 1u << 13,
+  MULTI_HASH_SHARED_SHA1_SHA1      = 1u << 14,
+  MULTI_HASH_SHARED_SHA1_MD5       = 1u << 15,
+  MULTI_HASH_SHARED_SHA1_MD5_MD5   = 1u << 17,
+  MULTI_HASH_SHARED_SHA256_MD5     = 1u << 18,
+  MULTI_HASH_SHARED_MD5_SHA1_MIX   = 1u << 19,
+  MULTI_HASH_SHARED_SHA512_RAW2    = 1u << 20,
+  MULTI_HASH_SHARED_SHA256_RAW2    = 1u << 21,
+  MULTI_HASH_SHARED_MD5_SHA1_MD5   = 1u << 22,
+  MULTI_HASH_SHARED_SHA224_SHA1    = 1u << 23
+};
+
+static u32 multi_hash_shared_family_for_mode (const int mode)
+{
+  switch (mode)
+  {
+    case 0:                               return MULTI_HASH_SHARED_MD5;
+    case 900:                             return MULTI_HASH_SHARED_MD4;
+    case 100:                             return MULTI_HASH_SHARED_SHA1;
+    case 1400:                            return MULTI_HASH_SHARED_SHA256;
+    case 1700:                            return MULTI_HASH_SHARED_SHA512;
+    case 1000:                            return MULTI_HASH_SHARED_NTLM;
+    case MDXFIND_HASH_MODE_FROM_ID (1):   return MULTI_HASH_SHARED_MD5;
+    case MDXFIND_HASH_MODE_FROM_ID (3):   return MULTI_HASH_SHARED_MD4;
+    case MDXFIND_HASH_MODE_FROM_ID (8):   return MULTI_HASH_SHARED_SHA1;
+    case MDXFIND_HASH_MODE_FROM_ID (10):  return MULTI_HASH_SHARED_SHA256;
+    case MDXFIND_HASH_MODE_FROM_ID (12):  return MULTI_HASH_SHARED_SHA512;
+    case MDXFIND_HASH_MODE_FROM_ID (369): return MULTI_HASH_SHARED_NTLM;
+    case 70:
+    case MDXFIND_HASH_MODE_FROM_ID (800): return MULTI_HASH_SHARED_MD5_UTF16LE;
+    case 170:
+    case MDXFIND_HASH_MODE_FROM_ID (727): return MULTI_HASH_SHARED_SHA1_UTF16LE;
+    case 1470:
+    case MDXFIND_HASH_MODE_FROM_ID (805): return MULTI_HASH_SHARED_SHA256_UTF16LE;
+    case 1770:
+    case MDXFIND_HASH_MODE_FROM_ID (808): return MULTI_HASH_SHARED_SHA512_UTF16LE;
+    case 2600:                            return MULTI_HASH_SHARED_MD5_MD5;
+    case 3500:                            return MULTI_HASH_SHARED_MD5_MD5_MD5;
+    case 4300:
+    case MDXFIND_HASH_MODE_FROM_ID (262): return MULTI_HASH_SHARED_MD5_UC_MD5;
+    case 4400:
+    case MDXFIND_HASH_MODE_FROM_ID (178): return MULTI_HASH_SHARED_MD5_SHA1;
+    case 4500:                            return MULTI_HASH_SHARED_SHA1_SHA1;
+    case 4700:
+    case MDXFIND_HASH_MODE_FROM_ID (160): return MULTI_HASH_SHARED_SHA1_MD5;
+    case 18500:
+    case MDXFIND_HASH_MODE_FROM_ID (287): return MULTI_HASH_SHARED_SHA1_MD5_MD5;
+    case 20800:
+    case MDXFIND_HASH_MODE_FROM_ID (164): return MULTI_HASH_SHARED_SHA256_MD5;
+    case 20900:
+    case MDXFIND_HASH_MODE_FROM_ID (442): return MULTI_HASH_SHARED_MD5_SHA1_MIX;
+    case 21000:
+    case MDXFIND_HASH_MODE_FROM_ID (38):  return MULTI_HASH_SHARED_SHA512_RAW2;
+    case 21400:
+    case MDXFIND_HASH_MODE_FROM_ID (36):  return MULTI_HASH_SHARED_SHA256_RAW2;
+    case 32800:
+    case MDXFIND_HASH_MODE_FROM_ID (188): return MULTI_HASH_SHARED_MD5_SHA1_MD5;
+    case 34500:
+    case MDXFIND_HASH_MODE_FROM_ID (766): return MULTI_HASH_SHARED_SHA224_SHA1;
+  }
+
+  return 0;
+}
+
+static bool multi_hash_modes_shared_eligible (const user_options_t *user_options)
+{
+  u32 families = 0;
+
+  for (u32 i = 0; i < user_options->multi_hash_modes_cnt; i++)
+  {
+    const u32 family = multi_hash_shared_family_for_mode (user_options->multi_hash_modes_buf[i]);
+
+    if (family == 0) return false;
+
+    // Native and mdxfind spellings of one digest are equivalent.  Do not fuse
+    // an ambiguous duplicate; ordered Option 1 semantics remain exact.
+
+    if (families & family) return false;
+
+    families |= family;
+  }
+
+  return true;
+}
+
+static bool attack_mode_uses_whole_candidate_rules (const u32 attack_mode)
+{
+  if (attack_mode == ATTACK_MODE_COMBI)   return true;
+  if (attack_mode == ATTACK_MODE_BF)      return true;
+  if (attack_mode == ATTACK_MODE_HYBRID1) return true;
+  if (attack_mode == ATTACK_MODE_HYBRID2) return true;
+  if (attack_mode == ATTACK_MODE_MULTI_HYBRID) return true;
+
+  return false;
+}
+
+static u32 user_options_original_argv_pos (const user_options_t *user_options, const char *arg)
+{
+  if (arg == NULL) return UINT32_MAX;
+
+  for (int i = 0; i < user_options->hc_argv_original_cnt; i++)
+  {
+    const char *original = user_options->hc_argv_original[i];
+
+    if (original == NULL) continue;
+
+    const uintptr_t arg_addr      = (uintptr_t) arg;
+    const uintptr_t original_addr = (uintptr_t) original;
+    const uintptr_t original_end  = original_addr + strlen (original);
+
+    if ((arg_addr >= original_addr) && (arg_addr <= original_end)) return (u32) i;
+  }
+
+  return UINT32_MAX;
+}
+
+static int attack_mode_combi_file_count (const user_options_t *user_options)
+{
+  if (user_options->attack_mode != ATTACK_MODE_COMBI) return 0;
+
+  if ((user_options->keyspace == true) || (user_options->total_candidates == true) || (user_options->stdout_flag == true)) return user_options->hc_argc;
+
+  return user_options->hc_argc - 1;
+}
 
 static const char *const ENCODING_FROM = "utf-8";
 static const char *const ENCODING_TO   = "utf-8";
@@ -187,6 +488,7 @@ int user_options_init (hashcat_ctx_t *hashcat_ctx)
   user_options->status                     = STATUS;
   user_options->status_json                = STATUS_JSON;
   user_options->pipeline_stats             = PIPELINE_STATS;
+  user_options->stdout_autohex             = false;
   user_options->task_time_breakdown        = TASK_TIME_BREAKDOWN;
   user_options->status_timer               = STATUS_TIMER;
   user_options->stdin_count                = STDIN_COUNT;
@@ -202,6 +504,23 @@ int user_options_init (hashcat_ctx_t *hashcat_ctx)
   user_options->hc_bin                     = PROGNAME;
   user_options->hc_argc                    = 0;
   user_options->hc_argv                    = NULL;
+  user_options->multi_hash_mode_output    = -1;
+  user_options->multi_hash_modes          = NULL;
+  user_options->multi_hash_modes_buf      = NULL;
+  user_options->multi_hash_modes_cnt      = 0;
+  user_options->multi_hash_modes_pos      = 0;
+  user_options->multi_hash_modes_shared   = false;
+  user_options->status_restore_sub        = STATUS_RESTORE_SUB;
+  user_options->stage_profile             = STAGE_PROFILE;
+  user_options->stage_profile_json        = STAGE_PROFILE_JSON;
+  user_options->candidate_min_upper       = 0;
+  user_options->candidate_min_lower       = 0;
+  user_options->candidate_min_digit       = 0;
+  user_options->candidate_min_symbol      = 0;
+  user_options->workload_profile          = WORKLOAD_PROFILE;
+  user_options->workload_profile_chgd     = false;
+  user_options->backend_devices_keepfree = BACKEND_DEVICES_KEEPFREE;
+  user_options->rp_files_pos              = (u32 *) hccalloc (256, sizeof (u32));
 
   return 0;
 }
@@ -211,6 +530,11 @@ void user_options_destroy (hashcat_ctx_t *hashcat_ctx)
   user_options_t *user_options = hashcat_ctx->user_options;
 
   hcfree (user_options->rp_files);
+  hcfree (user_options->rp_files_pos);
+  hcfree (user_options->multi_hash_modes_buf);
+
+  hcfree (user_options->hc_argv_pos);
+  hcfree (user_options->hc_argv_original);
 
   hcfree (user_options->hc_argv_alias);
 
@@ -349,6 +673,25 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
 {
   user_options_t *user_options = hashcat_ctx->user_options;
 
+  // A mode-13 pipeline may contain more rule stages than the historical fixed option buffer.
+  // One rule option cannot outnumber argv entries, so sizing both arrays to argc removes that cap.
+
+  if (argc > 256)
+  {
+    user_options->rp_files = (char **) hcrealloc (user_options->rp_files, 256 * sizeof (char *), (argc - 256) * sizeof (char *));
+    user_options->rp_files_pos = (u32 *) hcrealloc (user_options->rp_files_pos, 256 * sizeof (u32), (argc - 256) * sizeof (u32));
+  }
+
+  user_options->hc_argv_original_cnt = argc;
+  user_options->hc_argv_original     = (char **) hccalloc (argc, sizeof (char *));
+
+  memcpy (user_options->hc_argv_original, argv, argc * sizeof (char *));
+
+  // Route getopt diagnostics through event_log_error() so the automatic support report receives
+  // the same command-line error the user sees instead of losing getopt's direct stderr output.
+
+  opterr = 0;
+
   int c = -1;
 
   int option_index;
@@ -450,8 +793,20 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
       case IDX_PLUGINS_DIR:               user_options->plugins_dir               = optarg;                          break;
       case IDX_STATUS:                    user_options->status                    = true;                            break;
       case IDX_STATUS_JSON:               user_options->status_json               = true;                            break;
-      case IDX_PIPELINE_STATS:            user_options->pipeline_stats            = true;                            break;
+      case IDX_STATUS_RESTORE_SUB:        user_options->status_restore_sub        = true;                            break;
+      case IDX_STAGE_PROFILE:             user_options->stage_profile             = true;                            break;
+      case IDX_STAGE_PROFILE_JSON:        user_options->stage_profile_json        = true;                            break;
       case IDX_TASK_TIME_BREAKDOWN:       user_options->task_time_breakdown       = true;                            break;
+      case IDX_STDOUT_AUTOHEX:             user_options->stdout_autohex            = true;                            break;
+      case IDX_CANDIDATE_MIN_UPPER:       user_options->candidate_min_upper       = MAX (user_options->candidate_min_upper,  hc_strtoul (optarg, NULL, 10)); break;
+      case IDX_CANDIDATE_MIN_LOWER:       user_options->candidate_min_lower       = MAX (user_options->candidate_min_lower,  hc_strtoul (optarg, NULL, 10)); break;
+      case IDX_CANDIDATE_MIN_DIGIT:       user_options->candidate_min_digit       = MAX (user_options->candidate_min_digit,  hc_strtoul (optarg, NULL, 10)); break;
+      case IDX_CANDIDATE_MIN_SYMBOL:      user_options->candidate_min_symbol      = MAX (user_options->candidate_min_symbol, hc_strtoul (optarg, NULL, 10)); break;
+      case IDX_REQUIRE_UPPER:             user_options->candidate_min_upper       = MAX (1, user_options->candidate_min_upper);  break;
+      case IDX_REQUIRE_LOWER:             user_options->candidate_min_lower       = MAX (1, user_options->candidate_min_lower);  break;
+      case IDX_REQUIRE_DIGIT:             user_options->candidate_min_digit       = MAX (1, user_options->candidate_min_digit);  break;
+      case IDX_REQUIRE_SYMBOL:            user_options->candidate_min_symbol      = MAX (1, user_options->candidate_min_symbol); break;
+      case IDX_PIPELINE_STATS:            user_options->pipeline_stats            = true;                            break;
       case IDX_STATUS_TIMER:              user_options->status_timer              = hc_strtoul (optarg, NULL, 10);   break;
       case IDX_MACHINE_READABLE:          user_options->machine_readable          = true;                            break;
       case IDX_MODULE_CACHE_REBUILD:      user_options->module_cache_rebuild      = true;                            break;
@@ -460,17 +815,41 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
       case IDX_LOOPBACK:                  user_options->loopback                  = true;                            break;
       case IDX_SESSION:                   user_options->session                   = optarg;
                                           user_options->session_chgd              = true;                            break;
-      case IDX_HASH_MODE:                 user_options->hash_mode                 = hc_strtoul (optarg, NULL, 10);
+      case IDX_HASH_MODE:                 if (mdxfind_hash_mode_parse (optarg, &user_options->hash_mode) == false)
+                                          {
+                                            user_options->hash_mode = hc_strtoul (optarg, NULL, 10);
+                                          }
                                           user_options->hash_mode_chgd            = true;                            break;
+      case IDX_MULTI_HASH_MODES:           hcfree (user_options->multi_hash_modes_buf);
+                                          user_options->multi_hash_modes_buf      = NULL;
+                                          user_options->multi_hash_modes_cnt      = 0;
+                                          if (multi_hash_modes_parse (optarg, &user_options->multi_hash_modes_buf, &user_options->multi_hash_modes_cnt) == false)
+                                          {
+                                            event_log_error (hashcat_ctx, "Invalid --multi-hash-modes list '%s'.", optarg);
+                                            return -1;
+                                          }
+                                          user_options->multi_hash_modes          = optarg;
+                                          user_options->multi_hash_modes_pos      = 0;
+                                          user_options->multi_hash_modes_chgd     = true;
+                                          user_options->hash_mode                 = user_options->multi_hash_modes_buf[0]; break;
       case IDX_RUNTIME:                   user_options->runtime                   = hc_strtoul (optarg, NULL, 10);
                                           user_options->runtime_chgd              = true;                            break;
       case IDX_METAL_COMPILER_RUNTIME:    user_options->metal_compiler_runtime    = hc_strtoul (optarg, NULL, 10);
                                           user_options->metal_compiler_runtime_chgd = true;                          break;
       case IDX_ATTACK_MODE:               user_options->attack_mode               = hc_strtoul (optarg, NULL, 10);
                                           user_options->attack_mode_chgd          = true;                            break;
-      case IDX_RP_FILE:                   user_options->rp_files[user_options->rp_files_cnt++] = optarg;             break;
-      case IDX_RP_FILE_CONCAT:            user_options->rp_files_concat           = true;                            break;
-      case IDX_RP_GEN:                    user_options->rp_gen                    = hc_strtoul (optarg, NULL, 10);   break;
+      case IDX_RP_FILE:
+      {
+        const u32 rp_pos = user_options->rp_files_cnt++;
+
+        user_options->rp_files[rp_pos]     = optarg;
+        user_options->rp_files_pos[rp_pos] = user_options_original_argv_pos (user_options, optarg);
+
+        break;
+      }
+      case IDX_RP_FILE_CONCAT:            user_options->rp_files_concat = true; break;
+      case IDX_RP_GEN:                    user_options->rp_gen                    = hc_strtoul (optarg, NULL, 10);
+                                           user_options->rp_gen_pos                = user_options_original_argv_pos (user_options, optarg); break;
       case IDX_RP_GEN_FUNC_MIN:           user_options->rp_gen_func_min           = hc_strtoul (optarg, NULL, 10);   break;
       case IDX_RP_GEN_FUNC_MAX:           user_options->rp_gen_func_max           = hc_strtoul (optarg, NULL, 10);   break;
       case IDX_RP_GEN_FUNC_SEL:           user_options->rp_gen_func_sel           = optarg;                          break;
@@ -494,12 +873,9 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
       case IDX_OUTFILE_CHECK_TIMER:       user_options->outfile_check_timer       = hc_strtoul (optarg, NULL, 10);   break;
       case IDX_WORDLIST_AUTOHEX_DISABLE:  user_options->wordlist_autohex          = false;                           break;
 
-      // -w chose one of four launch budgets and the frugality margin that went with it. There is one
-      // budget now, so there is nothing left for it to select. Every tutorial, wiki page and cracking
-      // front end in the world passes it, so it is still accepted and now does nothing. Warning about
-      // it would put a line on the screen of every one of those runs for no benefit.
-
-      case IDX_WORKLOAD_PROFILE:                                                                     break;
+      case IDX_WORKLOAD_PROFILE: user_options->workload_profile = hc_strtoul (optarg, NULL, 10);
+                                 user_options->workload_profile_chgd = true; break;
+      case IDX_BACKEND_DEVICES_KEEPFREE: user_options->backend_devices_keepfree = hc_strtoul (optarg, NULL, 10); break;
       case IDX_HEX_CHARSET:               user_options->hex_charset               = true;                            break;
       case IDX_HEX_SALT:                  user_options->hex_salt                  = true;                            break;
       case IDX_HEX_WORDLIST:              user_options->hex_wordlist              = true;                            break;
@@ -587,10 +963,32 @@ int user_options_getopt (hashcat_ctx_t *hashcat_ctx, int argc, char **argv)
 
   if (user_options->increment > INCREMENT_INVERSED) user_options->increment = INCREMENT_INVERSED;
 
+  // JSON is the deterministic winner if both reporting forms were requested,
+  // regardless of their order on the command line.
+
+  pipe_profile_configure (user_options->stage_profile || user_options->stage_profile_json, user_options->stage_profile_json);
+
   user_options->hc_bin = argv[0];
 
   user_options->hc_argc = argc - optind;
   user_options->hc_argv = argv + optind;
+
+  user_options->hc_argv_pos = (u32 *) hccalloc (user_options->hc_argc, sizeof (u32));
+
+  for (int i = 0; i < user_options->hc_argc; i++)
+  {
+    user_options->hc_argv_pos[i] = user_options_original_argv_pos (user_options, user_options->hc_argv[i]);
+  }
+
+  // A policy must inspect the complete candidate after its ordinary transforms. The generic host
+  // producer is Hashcat's one attack-independent place where that representation exists. Mode 13
+  // already assembles its complete ordered pipeline on the host and is filtered in that producer.
+
+  if ((candidate_policy_active (user_options) == true)
+   && (user_options->attack_mode != ATTACK_MODE_MULTI_HYBRID))
+  {
+    user_options->slow_candidates = true;
+  }
 
   return 0;
 }
@@ -617,6 +1015,91 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
 {
   user_options_t *user_options = hashcat_ctx->user_options;
 
+  if ((user_options->multi_hash_modes_chgd == false) && (user_options->hash_mode == SHOOTER_MULTI_HASH_SHARED_MODE))
+  {
+    event_log_error (hashcat_ctx, "Hash mode %d is internal; use --multi-hash-modes instead.", SHOOTER_MULTI_HASH_SHARED_MODE);
+
+    return -1;
+  }
+
+  if (user_options->multi_hash_modes_chgd == true)
+  {
+    if (user_options->hash_mode_chgd == true)
+    {
+      event_log_error (hashcat_ctx, "Use either -m/--hash-type or --multi-hash-modes, not both.");
+
+      return -1;
+    }
+
+    if (user_options->multi_hash_modes_cnt < 2)
+    {
+      event_log_error (hashcat_ctx, "--multi-hash-modes requires at least two distinct hash modes.");
+
+      return -1;
+    }
+
+    if ((user_options->benchmark == true) || (user_options->benchmark_all == true))
+    {
+      event_log_error (hashcat_ctx, "--multi-hash-modes is not supported with benchmark mode.");
+
+      return -1;
+    }
+
+    if ((user_options->identify == true) || (user_options->backend_info > 0) || (user_options->hash_info > 0))
+    {
+      event_log_error (hashcat_ctx, "--multi-hash-modes is only supported for cracking, --show, and --left sessions.");
+
+      return -1;
+    }
+
+    if ((user_options->stdout_flag == true) || (user_options->keyspace == true) || (user_options->total_candidates == true))
+    {
+      event_log_error (hashcat_ctx, "--multi-hash-modes requires a hash input and cannot be used with --stdout or keyspace-only modes.");
+
+      return -1;
+    }
+
+    if (user_options->remove == true)
+    {
+      event_log_error (hashcat_ctx, "--remove is not supported with --multi-hash-modes because one mode must not remove input needed by a later mode.");
+
+      return -1;
+    }
+
+    user_options->multi_hash_modes_shared = false;
+
+    if ((user_options->show == false)
+     && (user_options->left == false)
+     && (multi_hash_modes_shared_eligible (user_options) == true))
+    {
+      user_options->multi_hash_modes_shared = true;
+      user_options->hash_mode = SHOOTER_MULTI_HASH_SHARED_MODE;
+    }
+    else
+    {
+      user_options->hash_mode = user_options->multi_hash_modes_buf[user_options->multi_hash_modes_pos];
+    }
+  }
+
+  if (candidate_policy_active (user_options) == true)
+  {
+    const u32 minimum_total = user_options->candidate_min_upper
+                            + user_options->candidate_min_lower
+                            + user_options->candidate_min_digit
+                            + user_options->candidate_min_symbol;
+
+    if ((user_options->candidate_min_upper  > PW_MAX)
+     || (user_options->candidate_min_lower  > PW_MAX)
+     || (user_options->candidate_min_digit  > PW_MAX)
+     || (user_options->candidate_min_symbol > PW_MAX)
+     || (minimum_total > PW_MAX))
+    {
+      event_log_error (hashcat_ctx, "Candidate class minimums cannot require more than %u total bytes.", PW_MAX);
+
+      return -1;
+    }
+  }
+
   if (user_options->hc_argc < 0)
   {
     event_log_error (hashcat_ctx, "hc_argc %d is invalid.", user_options->hc_argc);
@@ -631,9 +1114,21 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
     return -1;
   }
 
-  // Every rule about which options go together, and in which action and attack mode an option has an
-  // effect, is in the option table. What is left here is the argument count, which depends on the
-  // positional arguments rather than on the options.
+  if ((attack_mode_combi_file_count (user_options) > 2)
+   && (user_options->slow_candidates == true))
+  {
+    event_log_error (hashcat_ctx, "Multi-file attack mode 1 is not compatible with -S/--slow-candidates.");
+
+    return -1;
+  }
+
+  if ((user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+   && (user_options->increment != INCREMENT_NONE))
+  {
+    event_log_error (hashcat_ctx, "Attack-mode 13 does not support -i/--increment. Its masks are fixed pipeline stages.");
+
+    return -1;
+  }
 
   if (option_table_check (hashcat_ctx) == -1) return -1;
 
@@ -719,7 +1214,7 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
     }
     else if (user_options->attack_mode == ATTACK_MODE_COMBI)
     {
-      if (user_options->hc_argc == 2)
+      if (user_options->hc_argc >= 2)
       {
         show_error = false;
       }
@@ -783,6 +1278,15 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
         show_error = false;
       }
     }
+    else if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+    {
+      // one or more ordered sources; rule-only pipelines are valid too
+
+      if ((user_options->hc_argc >= 1) || (user_options->rp_files_cnt > 0) || (user_options->rp_gen > 0))
+      {
+        show_error = false;
+      }
+    }
     else if (user_options->attack_mode == ATTACK_MODE_HYBRID2)
     {
       // the mask, and at least one wordlist
@@ -819,7 +1323,7 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
     }
     else if (user_options->attack_mode == ATTACK_MODE_COMBI)
     {
-      if (user_options->hc_argc == 2)
+      if (user_options->hc_argc >= 2)
       {
         show_error = false;
       }
@@ -883,6 +1387,15 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
         show_error = false;
       }
     }
+    else if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+    {
+      // one or more ordered sources; rule-only pipelines are valid too
+
+      if ((user_options->hc_argc >= 1) || (user_options->rp_files_cnt > 0) || (user_options->rp_gen > 0))
+      {
+        show_error = false;
+      }
+    }
     else if (user_options->attack_mode == ATTACK_MODE_HYBRID2)
     {
       // the mask, and at least one wordlist
@@ -919,7 +1432,7 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
     }
     else if (user_options->attack_mode == ATTACK_MODE_COMBI)
     {
-      if (user_options->hc_argc == 3)
+      if (user_options->hc_argc >= 3)
       {
         show_error = false;
       }
@@ -983,6 +1496,15 @@ int user_options_sanity (hashcat_ctx_t *hashcat_ctx)
       // mask has one
 
       if ((user_options->hc_argc == 3) || (user_options->hc_argc == 4))
+      {
+        show_error = false;
+      }
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+    {
+      // the hash file plus one or more ordered sources; rule-only pipelines are valid too
+
+      if ((user_options->hc_argc >= 2) || ((user_options->hc_argc == 1) && ((user_options->rp_files_cnt > 0) || (user_options->rp_gen > 0))))
       {
         show_error = false;
       }
@@ -1167,6 +1689,11 @@ static void user_options_alias_attack_mode (hashcat_ctx_t *hashcat_ctx)
   const bool hybrid_takes_rules = (hybrid_is_typed == true) && (rules_given == true);
 
   if ((attack_mode != ATTACK_MODE_COMBI) && (attack_mode != ATTACK_MODE_HYBRID1) && (attack_mode != ATTACK_MODE_HYBRID2) && (attack_mode != ATTACK_MODE_PCFG) && (attack_mode != ATTACK_MODE_TABLE) && (attack_mode != ATTACK_MODE_PRINCE) && (attack_mode != ATTACK_MODE_TOKENMASK) && (mask_takes_rules == false) && (hybrid_takes_rules == false)) return;
+
+  // Shooter applies -r/-g after the complete candidate in these modes. Keep those attacks on their
+  // original host-built paths; the upstream -a 12 aliases use the combinator amplifier for the mask.
+
+  if ((user_options->rp_files_cnt > 0) || (user_options->rp_gen > 0)) return;
 
   // The argument count was checked against the mode the user typed, so anything that did not pass
   // that check is left alone for the error to be reported the way it always was.
@@ -1568,7 +2095,14 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     user_options->outfile_format        = OUTFILE_FMT_PLAIN;
     user_options->quiet                 = true;
 
-    if (user_options->attack_mode == ATTACK_MODE_STRAIGHT)
+    const bool whole_candidate_rules = (((user_options->rp_files_cnt > 0) || (user_options->rp_gen > 0))
+                                      && (attack_mode_uses_whole_candidate_rules (user_options->attack_mode) == true));
+
+    if (whole_candidate_rules == true)
+    {
+      user_options->kernel_loops = KERNEL_RULES;
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_STRAIGHT)
     {
       user_options->kernel_loops = KERNEL_RULES;
     }
@@ -1583,6 +2117,10 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
     else if ((user_options->attack_mode == ATTACK_MODE_HYBRID1) || (user_options->attack_mode == ATTACK_MODE_HYBRID))
     {
       user_options->kernel_loops = KERNEL_COMBS;
+    }
+    else if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+    {
+      user_options->kernel_loops = KERNEL_RULES;
     }
     else if (user_options->attack_mode == ATTACK_MODE_HYBRID2)
     {
@@ -1717,7 +2255,7 @@ void user_options_preprocess (hashcat_ctx_t *hashcat_ctx)
 
   if (user_options->stdout_flag == false && user_options->benchmark == false && user_options->keyspace == false)
   {
-    if (user_options->hash_mode == 0 && user_options->hash_mode_chgd == false)
+    if (user_options->hash_mode == 0 && user_options->hash_mode_chgd == false && user_options->multi_hash_modes_chgd == false)
     {
       user_options->autodetect = true;
     }
@@ -2000,6 +2538,7 @@ static u32 user_options_extra_base_source (hashcat_ctx_t *hashcat_ctx)
 
   if (attack_mode == ATTACK_MODE_BF)      return BASE_SOURCE_MASK;
   if (attack_mode == ATTACK_MODE_GENERIC) return BASE_SOURCE_FEED;
+  if (attack_mode == ATTACK_MODE_MULTI_HYBRID) return BASE_SOURCE_NONE;
 
   const bool reads_words = (attack_mode == ATTACK_MODE_STRAIGHT) || (attack_mode == ATTACK_MODE_COMBI) || (attack_mode == ATTACK_MODE_HYBRID1) || (attack_mode == ATTACK_MODE_HYBRID2) || (attack_mode == ATTACK_MODE_HYBRID) || (attack_mode == ATTACK_MODE_ASSOCIATION);
 
@@ -2068,7 +2607,7 @@ void user_options_extra_init_late (hashcat_ctx_t *hashcat_ctx)
   {
     if (user_options_extra->base_source != BASE_SOURCE_MASK) return;
 
-    if (optimized_kernel == false) return;
+    if ((user_options_extra->whole_candidate_rules == false) && (optimized_kernel == false)) return;
 
     user_options_extra->base_source   = BASE_SOURCE_FEED;
     user_options_extra->wordlist_mode = WL_MODE_GENERIC;
@@ -2151,6 +2690,21 @@ void user_options_extra_init (hashcat_ctx_t *hashcat_ctx)
     user_options_extra->separator = user_options->separator[0];
   }
 
+  // Whole-candidate rules use the straight kernel's rule amplifier after the requested attack has
+  // built its complete candidate. Modes 0, 8 and 9 already have that layout natively.
+
+  const bool has_rules = (user_options->rp_files_cnt > 0) || (user_options->rp_gen > 0);
+
+  user_options_extra->whole_candidate_rules = false;
+
+  if (has_rules == true)
+  {
+    if (attack_mode_uses_whole_candidate_rules (user_options->attack_mode) == true)
+    {
+      user_options_extra->whole_candidate_rules = true;
+    }
+  }
+
   // attack-kern
 
   user_options_extra->attack_kern = ATTACK_KERN_NONE;
@@ -2158,11 +2712,12 @@ void user_options_extra_init (hashcat_ctx_t *hashcat_ctx)
   switch (user_options->attack_mode)
   {
     case ATTACK_MODE_STRAIGHT:      user_options_extra->attack_kern = ATTACK_KERN_STRAIGHT; break;
-    case ATTACK_MODE_COMBI:         user_options_extra->attack_kern = ATTACK_KERN_COMBI;    break;
-    case ATTACK_MODE_BF:            user_options_extra->attack_kern = ATTACK_KERN_BF;       break;
-    case ATTACK_MODE_HYBRID1:       user_options_extra->attack_kern = ATTACK_KERN_COMBI;    break;
-    case ATTACK_MODE_HYBRID2:       user_options_extra->attack_kern = ATTACK_KERN_COMBI;    break;
+    case ATTACK_MODE_COMBI:         user_options_extra->attack_kern = (user_options_extra->whole_candidate_rules == true) ? ATTACK_KERN_STRAIGHT : ATTACK_KERN_COMBI; break;
+    case ATTACK_MODE_BF:            user_options_extra->attack_kern = (user_options_extra->whole_candidate_rules == true) ? ATTACK_KERN_STRAIGHT : ATTACK_KERN_BF; break;
+    case ATTACK_MODE_HYBRID1:       user_options_extra->attack_kern = (user_options_extra->whole_candidate_rules == true) ? ATTACK_KERN_STRAIGHT : ATTACK_KERN_COMBI; break;
+    case ATTACK_MODE_HYBRID2:       user_options_extra->attack_kern = (user_options_extra->whole_candidate_rules == true) ? ATTACK_KERN_STRAIGHT : ATTACK_KERN_COMBI; break;
     case ATTACK_MODE_HYBRID:        user_options_extra->attack_kern = ATTACK_KERN_COMBI;    break;
+    case ATTACK_MODE_MULTI_HYBRID:  user_options_extra->attack_kern = ATTACK_KERN_STRAIGHT; break;
     case ATTACK_MODE_GENERIC:       user_options_extra->attack_kern = ATTACK_KERN_STRAIGHT; break;
     case ATTACK_MODE_ASSOCIATION:   user_options_extra->attack_kern = ATTACK_KERN_STRAIGHT; break;
   }
@@ -2555,7 +3110,7 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
 
     if (rc_getaddrinfo != 0)
     {
-      fprintf (stderr, "%s: %s\n", user_options->brain_host, gai_strerror (rc_getaddrinfo));
+      event_log_error (hashcat_ctx, "%s: %s", user_options->brain_host, gai_strerror (rc_getaddrinfo));
 
       return -1;
     }
@@ -2755,79 +3310,140 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
   }
   else if (user_options->attack_mode == ATTACK_MODE_COMBI)
   {
-    // mode easy mode here because both files must exist and readable
-
-    if (user_options_extra->hc_workc == 2)
+    for (int i = 0; i < user_options_extra->hc_workc; i++)
     {
-      char *dictfile1 = user_options_extra->hc_workv[0];
-      char *dictfile2 = user_options_extra->hc_workv[1];
+      char *dictfile = user_options_extra->hc_workv[i];
 
-      if (hc_path_exist (dictfile1) == false)
+      if (hc_path_exist (dictfile) == false)
       {
-        const int path_errno = errno;
-
-        event_log_error (hashcat_ctx, "%s: %s", dictfile1, strerror (path_errno));
-
-        status_set_rc_error (hashcat_ctx, path_missing_rc (path_errno));
+        event_log_error (hashcat_ctx, "%s: %s", dictfile, strerror (errno));
 
         return -1;
       }
 
-      if (hc_path_is_directory (dictfile1) == true)
+      if (hc_path_is_directory (dictfile) == true)
       {
-        event_log_error (hashcat_ctx, "%s: A directory cannot be used as a wordlist argument.", dictfile1);
+        event_log_error (hashcat_ctx, "%s: A directory cannot be used as a wordlist argument.", dictfile);
 
         status_set_rc_error (hashcat_ctx, RC_FINAL_ERROR_COMMAND);
 
         return -1;
       }
 
-      if (hc_path_read (dictfile1) == false)
+      if (hc_path_read (dictfile) == false)
       {
-        event_log_error (hashcat_ctx, "%s: %s", dictfile1, strerror (errno));
+        event_log_error (hashcat_ctx, "%s: %s", dictfile, strerror (errno));
 
         return -1;
       }
 
-      if (hc_path_has_bom (dictfile1) == true)
+      if (hc_path_has_bom (dictfile) == true)
       {
-        event_log_warning (hashcat_ctx, "%s: Byte Order Mark (BOM) was detected", dictfile1);
+        event_log_warning (hashcat_ctx, "%s: Byte Order Mark (BOM) was detected", dictfile);
 
         //return -1;
       }
+    }
+  }
+  else if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    for (int i = 0; i < user_options_extra->hc_workc; i++)
+    {
+      const char *source = NULL;
+      bool mask_file = false;
 
-      if (hc_path_exist (dictfile2) == false)
+      const attack13_stage_type_t type = attack13_classify_arg (user_options_extra->hc_workv[i], &source, &mask_file);
+
+      if (type == ATTACK13_STAGE_MASK)
       {
-        const int path_errno = errno;
+        if (mask_file == false) continue;
 
-        event_log_error (hashcat_ctx, "%s: %s", dictfile2, strerror (path_errno));
+        if (hc_path_exist (source) == false)
+        {
+          event_log_error (hashcat_ctx, "%s: %s", source, strerror (errno));
 
-        status_set_rc_error (hashcat_ctx, path_missing_rc (path_errno));
+          return -1;
+        }
+
+        if (hc_path_is_directory (source) == true)
+        {
+          event_log_error (hashcat_ctx, "%s: A directory cannot be used as an attack-mode 13 mask file.", source);
+
+          return -1;
+        }
+
+        if (hc_path_read (source) == false)
+        {
+          event_log_error (hashcat_ctx, "%s: %s", source, strerror (errno));
+
+          return -1;
+        }
+
+        if (hc_path_has_bom (source) == true)
+        {
+          event_log_warning (hashcat_ctx, "%s: Byte Order Mark (BOM) was detected", source);
+        }
+
+        continue;
+      }
+
+      if (hc_path_exist (source) == false)
+      {
+        event_log_error (hashcat_ctx, "%s: %s", source, strerror (errno));
 
         return -1;
       }
 
-      if (hc_path_is_directory (dictfile2) == true)
+      if (hc_path_is_directory (source) == true)
       {
-        event_log_error (hashcat_ctx, "%s: A directory cannot be used as a wordlist argument.", dictfile2);
+        event_log_error (hashcat_ctx, "%s: A directory cannot be used as an attack-mode 13 wordlist.", source);
 
         status_set_rc_error (hashcat_ctx, RC_FINAL_ERROR_COMMAND);
 
         return -1;
       }
 
-      if (hc_path_read (dictfile2) == false)
+      if (hc_path_read (source) == false)
       {
-        event_log_error (hashcat_ctx, "%s: %s", dictfile2, strerror (errno));
+        event_log_error (hashcat_ctx, "%s: %s", source, strerror (errno));
 
         return -1;
       }
 
-      if (hc_path_has_bom (dictfile2) == true)
+      if (hc_path_has_bom (source) == true)
       {
-        event_log_warning (hashcat_ctx, "%s: Byte Order Mark (BOM) was detected", dictfile2);
+        event_log_warning (hashcat_ctx, "%s: Byte Order Mark (BOM) was detected", source);
+      }
+    }
 
-        //return -1;
+    for (int i = 0; i < (int) user_options->rp_files_cnt; i++)
+    {
+      char *rp_file = user_options->rp_files[i];
+
+      if (hc_path_exist (rp_file) == false)
+      {
+        event_log_error (hashcat_ctx, "%s: %s", rp_file, strerror (errno));
+
+        return -1;
+      }
+
+      if (hc_path_is_directory (rp_file) == true)
+      {
+        event_log_error (hashcat_ctx, "%s: A directory cannot be used as a rulefile argument.", rp_file);
+
+        return -1;
+      }
+
+      if (hc_path_read (rp_file) == false)
+      {
+        event_log_error (hashcat_ctx, "%s: %s", rp_file, strerror (errno));
+
+        return -1;
+      }
+
+      if (hc_path_has_bom (rp_file) == true)
+      {
+        event_log_warning (hashcat_ctx, "%s: Byte Order Mark (BOM) was detected", rp_file);
       }
     }
   }
@@ -3294,6 +3910,8 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
         return -1;
       }
     }
+
+    if (outfile_test_write (hashcat_ctx) == -1) return -1;
   }
 
   // check for outfile vs. hashfile
@@ -3327,21 +3945,9 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
   }
   else if (user_options->attack_mode == ATTACK_MODE_COMBI)
   {
-    if (user_options_extra->hc_workc == 2)
+    for (int i = 0; i < user_options_extra->hc_workc; i++)
     {
-      char *dictfile1 = user_options_extra->hc_workv[0];
-      char *dictfile2 = user_options_extra->hc_workv[1];
-
-      if (hc_same_files (outfile_ctx->filename, dictfile1) == true)
-      {
-        event_log_error (hashcat_ctx, "Outfile and wordlist cannot point to the same file.");
-
-        status_set_rc_error (hashcat_ctx, RC_FINAL_ERROR_COMMAND);
-
-        return -1;
-      }
-
-      if (hc_same_files (outfile_ctx->filename, dictfile2) == true)
+      if (hc_same_files (outfile_ctx->filename, user_options_extra->hc_workv[i]) == true)
       {
         event_log_error (hashcat_ctx, "Outfile and wordlist cannot point to the same file.");
 
@@ -3381,6 +3987,23 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
         event_log_error (hashcat_ctx, "Outfile and wordlist cannot point to the same file.");
 
         status_set_rc_error (hashcat_ctx, RC_FINAL_ERROR_COMMAND);
+
+        return -1;
+      }
+    }
+  }
+  else if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    for (int i = 0; i < user_options_extra->hc_workc; i++)
+    {
+      const char *source = NULL;
+      bool mask_file = false;
+
+      if (attack13_classify_arg (user_options_extra->hc_workv[i], &source, &mask_file) != ATTACK13_STAGE_WORDLIST) continue;
+
+      if (hc_same_files (outfile_ctx->filename, (char *) source) == true)
+      {
+        event_log_error (hashcat_ctx, "Outfile and wordlist cannot point to the same file.");
 
         return -1;
       }
@@ -3510,7 +4133,46 @@ int user_options_check_files (hashcat_ctx_t *hashcat_ctx)
 
   const bool mode_needed = (user_options->usage == 0) && (user_options->backend_info == 0) && (user_options->autodetect == false) && ((user_options->hash_info == 0) || (user_options->hash_mode_chgd == true));
 
-  const bool module_skipped = (mode_needed == false) && (module_options_broken (user_options, user_options->hash_mode) == true);
+  if (user_options->multi_hash_modes_chgd == true)
+  {
+    const int hash_mode_save = user_options->hash_mode;
+    const bool quiet_save = user_options->quiet;
+
+    user_options->quiet = true;
+
+    for (u32 i = 0; i < user_options->multi_hash_modes_cnt; i++)
+    {
+      user_options->hash_mode = user_options->multi_hash_modes_buf[i];
+
+      int rc = hashconfig_init (hashcat_ctx);
+
+      if ((rc == 0) && (user_options->autodetect == false))
+      {
+        rc = option_table_check_module (hashcat_ctx, OPTION_MODULE_SAY | OPTION_MODULE_RANGE);
+      }
+
+      hashconfig_destroy (hashcat_ctx);
+
+      if (rc == -1)
+      {
+        char hash_mode_buf[16];
+
+        hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+        user_options->hash_mode = hash_mode_save;
+        user_options->quiet = quiet_save;
+
+        event_log_error (hashcat_ctx, "Hash-mode '%s' in --multi-hash-modes is not available in this build.", hash_mode_buf);
+
+        return -1;
+      }
+    }
+
+    user_options->hash_mode = hash_mode_save;
+    user_options->quiet = quiet_save;
+  }
+  const bool module_skipped = (user_options->multi_hash_modes_chgd == true)
+                          || ((mode_needed == false) && (module_options_broken (user_options, user_options->hash_mode) == true));
 
   if (module_skipped == false)
   {
@@ -3740,6 +4402,10 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   logfile_top_uint   (user_options->benchmark_json);
   logfile_top_uint   (user_options->benchmark_max);
   logfile_top_uint   (user_options->benchmark_min);
+  logfile_top_uint   (user_options->candidate_min_upper);
+  logfile_top_uint   (user_options->candidate_min_lower);
+  logfile_top_uint   (user_options->candidate_min_digit);
+  logfile_top_uint   (user_options->candidate_min_symbol);
   logfile_top_uint   (user_options->benchmark_pure);
   logfile_top_uint   (user_options->bitmap_max);
   logfile_top_uint   (user_options->bitmap_min);
@@ -3749,7 +4415,18 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   logfile_top_uint   (user_options->force);
   logfile_top_uint   (user_options->hwmon);
   logfile_top_uint   (user_options->hwmon_temp_abort);
-  logfile_top_uint   (user_options->hash_mode);
+  if (MDXFIND_HASH_MODE_IS_NAMED (user_options->hash_mode))
+  {
+    char hash_mode_buf[16];
+
+    hash_mode_to_string (user_options->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+    logfile_top_var_string ("user_options->hash_mode", hash_mode_buf);
+  }
+  else
+  {
+    logfile_top_uint (user_options->hash_mode);
+  }
   logfile_top_uint   (user_options->hex_charset);
   logfile_top_uint   (user_options->hex_salt);
   logfile_top_uint   (user_options->hex_wordlist);
@@ -3807,6 +4484,10 @@ void user_options_logger (hashcat_ctx_t *hashcat_ctx)
   logfile_top_uint   (user_options->status);
   logfile_top_uint   (user_options->json);
   logfile_top_uint   (user_options->status_json);
+  logfile_top_uint   (user_options->status_restore_sub);
+  logfile_top_uint   (user_options->stage_profile);
+  logfile_top_uint   (user_options->stage_profile_json);
+  logfile_top_uint   (user_options->task_time_breakdown);
   logfile_top_uint   (user_options->status_timer);
   logfile_top_uint   (user_options->stdout_flag);
   logfile_top_uint   (user_options->usage);

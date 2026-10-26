@@ -17,6 +17,8 @@
 #include "feed_ctx.h"
 #include "ext_lzma.h"
 #include "mpsp.h"
+#include "rp.h"
+#include "rp_cpu.h"
 #include "status_rc.h"
 
 static const char *const DEF_MASK = "?1?2?2?2?2?2?2?3?3?3?3?d?d?d?d";
@@ -430,7 +432,7 @@ static int mp_set_w_marker (hashcat_ctx_t *hashcat_ctx, const char *mask_buf, co
 
   if ((user_options->attack_mode != ATTACK_MODE_HYBRID) && (mask_feed_kind (user_options) != MASK_FEED_HYBRID))
   {
-    event_log_error (hashcat_ctx, "?w is supported in attack-mode 12 only. Failed mask: %s", mask_buf);
+    event_log_error (hashcat_ctx, "?w is supported in attack-mode 12 only. In attack-mode 13, put the wordlist itself at this pipeline position. Failed mask: %s", mask_buf);
 
     return -1;
   }
@@ -1254,7 +1256,7 @@ static int sp_setup_tbl (hashcat_ctx_t *hashcat_ctx)
   u64 z = *ptr++;
 
   memcpy (root_stats_buf,   ptr, sizeof (u64) * SP_ROOT_CNT);   ptr += SP_ROOT_CNT;
-  memcpy (markov_stats_buf, ptr, sizeof (u64) * markov_cnt); // ptr += markov_cnt;
+  if (markov_cnt > 0) memcpy (markov_stats_buf, ptr, sizeof (u64) * markov_cnt); // ptr += markov_cnt;
 
   hcfree (inbuf);
   hcfree (outbuf);
@@ -1312,7 +1314,7 @@ static int sp_setup_tbl (hashcat_ctx_t *hashcat_ctx)
   if (markov == false)
   {
     memset (root_stats_buf,   0, SP_ROOT_CNT   * sizeof (u64));
-    memset (markov_stats_buf, 0, markov_cnt * sizeof (u64));
+    if (markov_cnt > 0) memset (markov_stats_buf, 0, markov_cnt * sizeof (u64));
   }
 
   if (classic)
@@ -2435,6 +2437,57 @@ static char *mask_ctx_parse_maskfile_find_mask (char *line_buf, const size_t lin
   return mask_buf;
 }
 
+// When a mask-based attack has whole-candidate rules, the complete mask is a host-built base word
+// and the GPU amplifier is reserved for the rule set. Build the full Markov keyspace here without
+// splitting it into the normal left/right device mask kernels.
+
+static int mask_ctx_update_loop_whole_rules (hashcat_ctx_t *hashcat_ctx)
+{
+  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+  mask_ctx_t           *mask_ctx     = hashcat_ctx->mask_ctx;
+
+  mask_ctx->mask = mask_ctx->masks[mask_ctx->masks_pos];
+
+  if (mask_ctx_parse_maskfile (hashcat_ctx) == -1) return -1;
+
+  if (mp_gen_css (hashcat_ctx, mask_ctx->mask, strlen (mask_ctx->mask), mask_ctx->mp_sys, mask_ctx->mp_usr, mask_ctx->css_buf, &mask_ctx->css_cnt) == -1) return -1;
+
+  if (user_options->attack_mode == ATTACK_MODE_BF)
+  {
+    if ((mask_ctx->css_cnt < hashconfig->pw_min) || (mask_ctx->css_cnt > hashconfig->pw_max))
+    {
+      event_log_warning (hashcat_ctx, "Skipping mask '%s' because its base length is outside the kernel range.", mask_ctx->mask);
+      event_log_warning (hashcat_ctx, NULL);
+
+      return -1;
+    }
+  }
+
+  u32 **uniq_tbls = (u32 **) hcmalloc (SP_PW_MAX * sizeof (u32 *));
+
+  for (int i = 0; i < SP_PW_MAX; i++) uniq_tbls[i] = (u32 *) hcmalloc (CHARSIZ * sizeof (u32));
+
+  mp_css_to_uniq_tbl (hashcat_ctx, mask_ctx->css_cnt, mask_ctx->css_buf, uniq_tbls);
+
+  const int rc_tbl_to_css = sp_tbl_to_css (hashcat_ctx, mask_ctx->root_table_buf, mask_ctx->markov_table_buf, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, user_options->markov_threshold, uniq_tbls, mask_ctx->css_cnt, mask_ctx->sp_pw_max_used);
+
+  for (int i = 0; i < SP_PW_MAX; i++) hcfree (uniq_tbls[i]);
+
+  hcfree (uniq_tbls);
+
+  if (rc_tbl_to_css == -1) return -1;
+
+  if (sp_get_sum (0, mask_ctx->css_cnt, mask_ctx->root_css_buf, &mask_ctx->bfs_cnt) == -1)
+  {
+    event_log_error (hashcat_ctx, "Integer overflow detected in keyspace of mask: %s", mask_ctx->mask);
+
+    return -1;
+  }
+
+  return 0;
+}
+
 // Does the mask start with the given marker? That is the first token and nothing before it, so the
 // test is the first two bytes and no walk is needed. "??w" starts with a literal question mark.
 
@@ -2497,6 +2550,57 @@ bool mask_arg_ends_with_marker (const char *arg, const char marker)
   return all;
 }
 
+attack13_stage_type_t attack13_classify_arg (const char *arg, const char **source, bool *mask_file)
+{
+  *source    = arg;
+  *mask_file = false;
+
+  if (strncmp (arg, "wordlist:", 9) == 0)
+  {
+    *source = arg + 9;
+
+    return ATTACK13_STAGE_WORDLIST;
+  }
+
+  if (strncmp (arg, "maskfile:", 9) == 0)
+  {
+    *source    = arg + 9;
+    *mask_file = true;
+
+    return ATTACK13_STAGE_MASK;
+  }
+
+  if (strncmp (arg, "mask:", 5) == 0)
+  {
+    *source = arg + 5;
+
+    return ATTACK13_STAGE_MASK;
+  }
+
+  if (strchr (arg, '?') != NULL) return ATTACK13_STAGE_MASK;
+
+  const size_t len = strlen (arg);
+
+  if (len >= 7)
+  {
+    const char *suffix = arg + len - 7;
+
+    if ((tolower ((unsigned char) suffix[0]) == '.')
+     && (tolower ((unsigned char) suffix[1]) == 'h')
+     && (tolower ((unsigned char) suffix[2]) == 'c')
+     && (tolower ((unsigned char) suffix[3]) == 'm')
+     && (tolower ((unsigned char) suffix[4]) == 'a')
+     && (tolower ((unsigned char) suffix[5]) == 's')
+     && (tolower ((unsigned char) suffix[6]) == 'k'))
+    {
+      *mask_file = true;
+
+      return ATTACK13_STAGE_MASK;
+    }
+  }
+
+  return ATTACK13_STAGE_WORDLIST;
+}
 // Defined below, next to the report that reads what it finds, and called from the hybrid branch of
 // the loop below.
 
@@ -2515,6 +2619,16 @@ int mask_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
 
   // A mask typed on the command line is part of the attack command. One read from a mask file is
   // part of the task.
+
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID) return 0;
+
+  if ((user_options_extra->whole_candidate_rules == true)
+   && ((user_options->attack_mode == ATTACK_MODE_BF)
+    || (user_options->attack_mode == ATTACK_MODE_HYBRID1)
+    || (user_options->attack_mode == ATTACK_MODE_HYBRID2)))
+  {
+    return mask_ctx_update_loop_whole_rules (hashcat_ctx);
+  }
 
   const rc_final_t mask_error = (mask_ctx->mask_from_file == true) ? RC_FINAL_ERROR_TASK : RC_FINAL_ERROR_COMMAND;
 
@@ -2664,11 +2778,17 @@ int mask_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
   }
   else if (user_options_extra->attack_kern == ATTACK_KERN_COMBI)
   {
-  // The mask is the base word source, so its size is the base word count and the amplifier count
+    // Shooter's unaliased -a 1 path is entirely wordlist-backed, including
+    // the three-or-more-file extension. It has no mask context to update.
+
+    if (user_options->attack_mode == ATTACK_MODE_COMBI)
+    {
+
+    }
+    // The mask is the base word source, so its size is the base word count and the amplifier count
     // belongs to the wordlist. That is -a 7 under a pure kernel, and -a 12 under a pure kernel
     // whenever its mask ends in ?w.
-
-    if (user_options_extra->base_source == BASE_SOURCE_MASK)
+    else if (user_options_extra->base_source == BASE_SOURCE_MASK)
     {
       mask_ctx->mask = mask_ctx->masks[mask_ctx->masks_pos];
 
@@ -3026,6 +3146,437 @@ int mask_ctx_update_loop (hashcat_ctx_t *hashcat_ctx)
       if (backend_session_update_mp_rl (hashcat_ctx, css_cnt_lr[0], css_cnt_lr[1]) == -1) return -1;
     }
   }
+
+  return 0;
+}
+
+static int attack13_stage_cmp (const void *p1, const void *p2)
+{
+  const attack13_stage_t *s1 = (const attack13_stage_t *) p1;
+  const attack13_stage_t *s2 = (const attack13_stage_t *) p2;
+
+  if (s1->command_pos < s2->command_pos) return -1;
+  if (s1->command_pos > s2->command_pos) return  1;
+
+  return 0;
+}
+
+static int attack13_split_mask_line (hashcat_ctx_t *hashcat_ctx, const char *line, mf_t parts[MAX_MFS], u32 *parts_cnt)
+{
+  memset (parts, 0, MAX_MFS * sizeof (mf_t));
+
+  u32 part = 0;
+  bool escaped = false;
+
+  for (size_t i = 0; line[i] != 0; i++)
+  {
+    if (escaped == true)
+    {
+      escaped = false;
+    }
+    else if (line[i] == '\\')
+    {
+      escaped = true;
+
+      continue;
+    }
+    else if (line[i] == ',')
+    {
+      parts[part].mf_buf[parts[part].mf_len] = 0;
+
+      if (++part == MAX_MFS)
+      {
+        event_log_error (hashcat_ctx, "Invalid attack-mode 13 mask-file line '%s'.", line);
+
+        return -1;
+      }
+
+      continue;
+    }
+
+    if (parts[part].mf_len == (int) sizeof (parts[part].mf_buf) - 1)
+    {
+      event_log_error (hashcat_ctx, "Attack-mode 13 mask-file field is too long in line '%s'.", line);
+
+      return -1;
+    }
+
+    parts[part].mf_buf[parts[part].mf_len++] = line[i];
+  }
+
+  parts[part].mf_buf[parts[part].mf_len] = 0;
+  *parts_cnt = part + 1;
+
+  return 0;
+}
+
+static void attack13_root_css (hashcat_ctx_t *hashcat_ctx, attack13_mask_t *attack_mask)
+{
+  const mask_ctx_t     *mask_ctx     = hashcat_ctx->mask_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  const u32 threshold = (user_options->markov_threshold == 0) ? CHARSIZ : user_options->markov_threshold;
+
+  memset (attack_mask->root_css_buf, 0, SP_PW_MAX * sizeof (cs_t));
+
+  for (u32 pos = 0; pos < attack_mask->css_cnt; pos++)
+  {
+    bool allowed[CHARSIZ] = { false };
+
+    for (u32 i = 0; i < attack_mask->css_buf[pos].cs_len; i++)
+    {
+      allowed[attack_mask->css_buf[pos].cs_buf[i] & 0xff] = true;
+    }
+
+    const hcstat_table_t *table = mask_ctx->root_table_buf + (pos * CHARSIZ);
+    cs_t *root = &attack_mask->root_css_buf[pos];
+
+    for (u32 i = 0; (i < CHARSIZ) && (root->cs_len < threshold); i++)
+    {
+      const u32 key = table[i].key;
+
+      if (allowed[key] == false) continue;
+
+      root->cs_buf[root->cs_len++] = key;
+    }
+  }
+}
+
+static int attack13_mask_init_one (hashcat_ctx_t *hashcat_ctx, attack13_mask_t *attack_mask, const char *line, const bool mask_file_line)
+{
+  mask_ctx_t *mask_ctx = hashcat_ctx->mask_ctx;
+
+  cs_t mp_usr[8];
+
+  memcpy (mp_usr, mask_ctx->mp_usr, sizeof (mp_usr));
+
+  const char *mask = line;
+
+  mf_t parts[MAX_MFS];
+  u32 parts_cnt = 0;
+
+  if (mask_file_line == true)
+  {
+    if (attack13_split_mask_line (hashcat_ctx, line, parts, &parts_cnt) == -1) return -1;
+
+    mask = parts[parts_cnt - 1].mf_buf;
+
+    if (parts_cnt > 1)
+    {
+      memset (mp_usr, 0, sizeof (mp_usr));
+
+      for (u32 i = 0; i < parts_cnt - 1; i++)
+      {
+        if (mp_setup_usr (hashcat_ctx, mask_ctx->mp_sys, mp_usr, parts[i].mf_buf, i, RC_FINAL_ERROR_TASK) == -1) return -1;
+      }
+    }
+  }
+
+  attack_mask->mask         = hcstrdup (mask);
+  attack_mask->css_buf      = (cs_t *) hccalloc (SP_PW_MAX, sizeof (cs_t));
+  attack_mask->root_css_buf = (cs_t *) hccalloc (SP_PW_MAX, sizeof (cs_t));
+
+  if (mp_gen_css (hashcat_ctx, attack_mask->mask, strlen (attack_mask->mask), mask_ctx->mp_sys, mp_usr, attack_mask->css_buf, &attack_mask->css_cnt) == -1) return -1;
+
+  attack13_root_css (hashcat_ctx, attack_mask);
+
+  if (sp_get_sum (0, attack_mask->css_cnt, attack_mask->root_css_buf, &attack_mask->candidates) == -1)
+  {
+    event_log_error (hashcat_ctx, "Integer overflow detected in attack-mode 13 mask stage: %s", attack_mask->mask);
+
+    return -1;
+  }
+
+  return 0;
+}
+
+static int attack13_mask_stage_init (hashcat_ctx_t *hashcat_ctx, attack13_stage_t *stage, const char *source, const bool mask_file)
+{
+  stage->source = hcstrdup (source);
+
+  if (mask_file == false)
+  {
+    stage->masks     = (attack13_mask_t *) hccalloc (1, sizeof (attack13_mask_t));
+    stage->masks_cnt = 1;
+
+    if (attack13_mask_init_one (hashcat_ctx, &stage->masks[0], source, false) == -1) return -1;
+
+    stage->candidates = stage->masks[0].candidates;
+
+    return 0;
+  }
+
+  HCFILE fp;
+
+  if (hc_fopen (&fp, source, "r") == false)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", source, strerror (errno));
+
+    return -1;
+  }
+
+  char *line_buf = (char *) hcmalloc (HCBUFSIZ_LARGE);
+
+  while (hc_feof (&fp) == 0)
+  {
+    const size_t line_len = fgetl (&fp, line_buf, HCBUFSIZ_LARGE);
+
+    if (line_len == 0) continue;
+    if (line_buf[0] == '#') continue;
+
+    stage->masks_cnt++;
+  }
+
+  hc_rewind (&fp);
+
+  stage->masks = (attack13_mask_t *) hccalloc (stage->masks_cnt, sizeof (attack13_mask_t));
+
+  u32 mask_pos = 0;
+
+  while (hc_feof (&fp) == 0)
+  {
+    const size_t line_len = fgetl (&fp, line_buf, HCBUFSIZ_LARGE);
+
+    if (line_len == 0) continue;
+    if (line_buf[0] == '#') continue;
+
+    attack13_mask_t *attack_mask = &stage->masks[mask_pos++];
+
+    attack_mask->offset = stage->candidates;
+
+    if (attack13_mask_init_one (hashcat_ctx, attack_mask, line_buf, true) == -1)
+    {
+      hcfree (line_buf);
+      hc_fclose (&fp);
+
+      return -1;
+    }
+
+    if (overflow_check_u64_add (stage->candidates, attack_mask->candidates) == true)
+    {
+      event_log_error (hashcat_ctx, "Integer overflow detected in attack-mode 13 mask file: %s", source);
+
+      hcfree (line_buf);
+      hc_fclose (&fp);
+
+      return -1;
+    }
+
+    stage->candidates += attack_mask->candidates;
+  }
+
+  hcfree (line_buf);
+  hc_fclose (&fp);
+
+  if (stage->masks_cnt == 0)
+  {
+    event_log_error (hashcat_ctx, "%s: Attack-mode 13 mask file contains no masks.", source);
+
+    return -1;
+  }
+
+  return 0;
+}
+
+static int attack13_rule_valid (const char *rule, const int rule_len)
+{
+  char in[RP_PASSWORD_SIZE]  = { 0 };
+  char out[RP_PASSWORD_SIZE] = { 0 };
+
+  return _old_apply_rule (rule, rule_len, in, 1, out) != RULE_RC_SYNTAX_ERROR;
+}
+
+static int attack13_rule_stage_init (hashcat_ctx_t *hashcat_ctx, attack13_stage_t *stage, const char *source)
+{
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  stage->source = hcstrdup (source);
+
+  HCFILE fp;
+
+  if (hc_fopen (&fp, source, "r") == false)
+  {
+    event_log_error (hashcat_ctx, "%s: %s", source, strerror (errno));
+
+    return -1;
+  }
+
+  char *rule_buf = (char *) hcmalloc (HCBUFSIZ_LARGE);
+  u32 rule_line = 0;
+
+  while (hc_feof (&fp) == 0)
+  {
+    const int rule_len = (int) fgetl (&fp, rule_buf, HCBUFSIZ_LARGE);
+
+    rule_line++;
+
+    if (rule_len == 0) continue;
+    if (rule_buf[0] == '#') continue;
+
+    if (attack13_rule_valid (rule_buf, rule_len) == false)
+    {
+      if (user_options->quiet == false) event_log_warning (hashcat_ctx, "Skipping invalid or unsupported rule in file %s on line %u: %s", source, rule_line, rule_buf);
+
+      continue;
+    }
+
+    stage->rules_cnt++;
+  }
+
+  hc_rewind (&fp);
+
+  stage->rules     = (char **) hccalloc (stage->rules_cnt, sizeof (char *));
+  stage->rule_lens = (u32 *)   hccalloc (stage->rules_cnt, sizeof (u32));
+
+  u32 rule_pos = 0;
+
+  while (hc_feof (&fp) == 0)
+  {
+    const int rule_len = (int) fgetl (&fp, rule_buf, HCBUFSIZ_LARGE);
+
+    if (rule_len == 0) continue;
+    if (rule_buf[0] == '#') continue;
+    if (attack13_rule_valid (rule_buf, rule_len) == false) continue;
+
+    stage->rules[rule_pos]     = hcstrdup (rule_buf);
+    stage->rule_lens[rule_pos] = (u32) rule_len;
+
+    rule_pos++;
+  }
+
+  hcfree (rule_buf);
+  hc_fclose (&fp);
+
+  if (stage->rules_cnt == 0)
+  {
+    event_log_error (hashcat_ctx, "%s: No valid rules left for attack-mode 13 stage.", source);
+
+    return -1;
+  }
+
+  stage->candidates = stage->rules_cnt;
+
+  return 0;
+}
+
+static int attack13_pipeline_init (hashcat_ctx_t *hashcat_ctx)
+{
+  mask_ctx_t                 *mask_ctx           = hashcat_ctx->mask_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  const u32 generated_cnt = (user_options->rp_gen > 0) ? 1 : 0;
+  const u32 stages_cnt    = (u32) user_options_extra->hc_workc + user_options->rp_files_cnt + generated_cnt;
+
+  if (stages_cnt == 0)
+  {
+    event_log_error (hashcat_ctx, "Attack-mode 13 needs at least one wordlist, mask or rule stage.");
+
+    return -1;
+  }
+
+  mask_ctx->attack13_stages     = (attack13_stage_t *) hccalloc (stages_cnt, sizeof (attack13_stage_t));
+  mask_ctx->attack13_stages_cnt = stages_cnt;
+
+  u32 stage_pos = 0;
+
+  const ptrdiff_t work_offset = user_options_extra->hc_workv - user_options->hc_argv;
+
+  for (int i = 0; i < user_options_extra->hc_workc; i++)
+  {
+    attack13_stage_t *stage = &mask_ctx->attack13_stages[stage_pos++];
+
+    const char *source = NULL;
+    bool mask_file = false;
+
+    stage->type        = attack13_classify_arg (user_options_extra->hc_workv[i], &source, &mask_file);
+    stage->command_pos = user_options->hc_argv_pos[work_offset + i];
+
+    if (source[0] == 0)
+    {
+      event_log_error (hashcat_ctx, "Attack-mode 13 stage source must not be empty.");
+
+      return -1;
+    }
+
+    if (stage->type == ATTACK13_STAGE_WORDLIST)
+    {
+      stage->source = hcstrdup (source);
+
+      if (generic_wordlist_keyspace (hashcat_ctx, source, &stage->candidates) == -1) return -1;
+    }
+    else
+    {
+      if (attack13_mask_stage_init (hashcat_ctx, stage, source, mask_file) == -1) return -1;
+    }
+  }
+
+  for (u32 i = 0; i < user_options->rp_files_cnt; i++)
+  {
+    attack13_stage_t *stage = &mask_ctx->attack13_stages[stage_pos++];
+
+    stage->type        = ATTACK13_STAGE_RULES;
+    stage->command_pos = user_options->rp_files_pos[i];
+
+    if (attack13_rule_stage_init (hashcat_ctx, stage, user_options->rp_files[i]) == -1) return -1;
+  }
+
+  if (generated_cnt != 0)
+  {
+    attack13_stage_t *stage = &mask_ctx->attack13_stages[stage_pos++];
+
+    stage->type        = ATTACK13_STAGE_RULES;
+    stage->source      = hcstrdup ("--rules-generate");
+    stage->command_pos = user_options->rp_gen_pos;
+    stage->generated   = true;
+
+    if (kernel_rules_generate (hashcat_ctx, &stage->generated_rules, &stage->rules_cnt, user_options->rp_gen_func_sel) == -1) return -1;
+
+    stage->candidates = stage->rules_cnt;
+  }
+
+  qsort (mask_ctx->attack13_stages, stages_cnt, sizeof (attack13_stage_t), attack13_stage_cmp);
+
+  u32 wordlist_ordinal = 0;
+  u64 candidates = 1;
+
+  for (int i = (int) stages_cnt - 1; i >= 0; i--)
+  {
+    attack13_stage_t *stage = &mask_ctx->attack13_stages[i];
+
+    stage->stride = candidates;
+
+    if (overflow_check_u64_mul (candidates, stage->candidates) == true)
+    {
+      event_log_error (hashcat_ctx, "Integer overflow detected in attack-mode 13 ordered pipeline.");
+
+      return -1;
+    }
+
+    candidates *= stage->candidates;
+  }
+
+  for (u32 i = 0; i < stages_cnt; i++)
+  {
+    attack13_stage_t *stage = &mask_ctx->attack13_stages[i];
+
+    if (stage->type != ATTACK13_STAGE_WORDLIST) continue;
+
+    stage->wordlist_ordinal = wordlist_ordinal++;
+  }
+
+  mask_ctx->attack13_wordlists_cnt = wordlist_ordinal;
+  mask_ctx->attack13_candidates    = candidates;
+  mask_ctx->attack13_host_stages_cnt    = stages_cnt;
+  mask_ctx->attack13_host_wordlists_cnt = wordlist_ordinal;
+  mask_ctx->attack13_amplifier           = 1;
+  mask_ctx->attack13_gpu_amplified       = false;
+  mask_ctx->bfs_cnt                = candidates;
+
+  mask_ctx->masks     = (char **) hccalloc (1, sizeof (char *));
+  mask_ctx->masks[0]  = hcstrdup ("ordered-pipeline");
+  mask_ctx->masks_cnt = 1;
+  mask_ctx->mask      = mask_ctx->masks[0];
 
   return 0;
 }
@@ -3951,6 +4502,17 @@ int mask_ctx_init (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID)
+  {
+    mask_ctx->sp_pw_max_used = 0;
+
+    if (sp_setup_tbl (hashcat_ctx) == -1) return -1;
+
+    if (attack13_pipeline_init (hashcat_ctx) == -1) return -1;
+
+    return 0;
+  }
+
   if ((user_options->attack_mode == ATTACK_MODE_BF) || (mask_feed_kind (user_options) == MASK_FEED_MASK))
   {
     if (user_options->benchmark == false)
@@ -4360,6 +4922,32 @@ void mask_ctx_destroy (hashcat_ctx_t *hashcat_ctx)
 
   hcfree (mask_ctx->root_table_buf);
   hcfree (mask_ctx->markov_table_buf);
+
+  for (u32 stage_pos = 0; stage_pos < mask_ctx->attack13_stages_cnt; stage_pos++)
+  {
+    attack13_stage_t *stage = &mask_ctx->attack13_stages[stage_pos];
+
+    hcfree (stage->source);
+
+    for (u32 mask_pos = 0; mask_pos < stage->masks_cnt; mask_pos++)
+    {
+      hcfree (stage->masks[mask_pos].mask);
+      hcfree (stage->masks[mask_pos].css_buf);
+      hcfree (stage->masks[mask_pos].root_css_buf);
+    }
+
+    if (stage->rules != NULL)
+    {
+      for (u32 rule_pos = 0; rule_pos < stage->rules_cnt; rule_pos++) hcfree (stage->rules[rule_pos]);
+    }
+
+    hcfree (stage->masks);
+    hcfree (stage->rules);
+    hcfree (stage->rule_lens);
+    hcfree (stage->generated_rules);
+  }
+
+  hcfree (mask_ctx->attack13_stages);
 
   for (u32 mask_pos = 0; mask_pos < mask_ctx->masks_cnt; mask_pos++)
   {

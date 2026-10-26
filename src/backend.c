@@ -37,6 +37,7 @@
 #include "recipe.h"
 #include "hwmon.h"
 #include "autotune.h"
+#include "mdxfind_modes.h"
 #include "user_options.h"
 #include "json.h"
 #include "status_rc.h"
@@ -392,19 +393,56 @@ void *hc_dev_kern_arg_pool (hc_device_param_t *device_param, const u32 i)
 // CUDA's context push is deliberately left standing. The rest of the setup for this device runs
 // against it, and backend_session_destroy pushes its own.
 
+#define CUDA_RESOURCE_RETRY_MAX   10
+#define CUDA_RESOURCE_RETRY_DELAY 5000000
+
+static int cuda_stream_create_with_retry (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
+{
+  for (int retry = 0; retry <= CUDA_RESOURCE_RETRY_MAX; retry++)
+  {
+    if (hc_cuStreamCreate (hashcat_ctx, &device_param->cuda_stream, CU_STREAM_DEFAULT) == 0) return 0;
+
+    if (retry == CUDA_RESOURCE_RETRY_MAX) break;
+
+    event_log_warning (hashcat_ctx, "Device #%u: CUDA stream creation failed; retrying in 5 seconds (%d/%d).", device_param->device_id + 1, retry + 1, CUDA_RESOURCE_RETRY_MAX);
+
+    usleep (CUDA_RESOURCE_RETRY_DELAY);
+  }
+
+  return -1;
+}
+
+static int cuda_event_create_with_retry (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, CUevent *event, const unsigned int flags, const int event_number)
+{
+  for (int retry = 0; retry <= CUDA_RESOURCE_RETRY_MAX; retry++)
+  {
+    if (hc_cuEventCreate (hashcat_ctx, event, flags) == 0) return 0;
+
+    if (retry == CUDA_RESOURCE_RETRY_MAX) break;
+
+    event_log_warning (hashcat_ctx, "Device #%u: CUDA event %d creation failed; retrying in 5 seconds (%d/%d).", device_param->device_id + 1, event_number, retry + 1, CUDA_RESOURCE_RETRY_MAX);
+
+    usleep (CUDA_RESOURCE_RETRY_DELAY);
+  }
+
+  return -1;
+}
+
 static const char *hc_dev_queue_create (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 {
+  const char *cuda_error = NULL;
+
   if (device_param->is_cuda == true)
   {
     if (hc_cuCtxPushCurrent (hashcat_ctx, device_param->cuda_context) == -1) return "cuCtxPushCurrent() failed";
 
-    if (hc_cuStreamCreate (hashcat_ctx, &device_param->cuda_stream, CU_STREAM_DEFAULT) == -1) return "cuStreamCreate() failed";
+    if (cuda_stream_create_with_retry (hashcat_ctx, device_param) == -1) { cuda_error = "cuStreamCreate() failed"; goto cuda_failure; }
 
-    if (hc_cuEventCreate (hashcat_ctx, &device_param->cuda_event1, CU_EVENT_BLOCKING_SYNC)  == -1) return "cuEventCreate() failed";
-    if (hc_cuEventCreate (hashcat_ctx, &device_param->cuda_event2, CU_EVENT_BLOCKING_SYNC)  == -1) return "cuEventCreate() failed";
-    if (hc_cuEventCreate (hashcat_ctx, &device_param->cuda_event3, CU_EVENT_DISABLE_TIMING) == -1) return "cuEventCreate() failed";
+    if (cuda_event_create_with_retry (hashcat_ctx, device_param, &device_param->cuda_event1, CU_EVENT_BLOCKING_SYNC, 1)  == -1) { cuda_error = "cuEventCreate() failed"; goto cuda_failure; }
+    if (cuda_event_create_with_retry (hashcat_ctx, device_param, &device_param->cuda_event2, CU_EVENT_BLOCKING_SYNC, 2)  == -1) { cuda_error = "cuEventCreate() failed"; goto cuda_failure; }
+    if (cuda_event_create_with_retry (hashcat_ctx, device_param, &device_param->cuda_event3, CU_EVENT_DISABLE_TIMING, 3) == -1) { cuda_error = "cuEventCreate() failed"; goto cuda_failure; }
 
-    if (hc_cuEventCreate (hashcat_ctx, &device_param->cuda_event_done, CU_EVENT_DISABLE_TIMING) == -1) return "cuEventCreate() failed";
+    if (cuda_event_create_with_retry (hashcat_ctx, device_param, &device_param->cuda_event_done, CU_EVENT_DISABLE_TIMING, 4) == -1) { cuda_error = "cuEventCreate() failed"; goto cuda_failure; }
 
     // Without pinned memory the launches take the synchronous path, so a failure here is not fatal.
 
@@ -469,6 +507,13 @@ static const char *hc_dev_queue_create (hashcat_ctx_t *hashcat_ctx, hc_device_pa
   }
 
   return NULL;
+
+cuda_failure:
+  hashcat_ctx->backend_ctx->cuda_startup_error = true;
+
+  hc_dev_unbind (hashcat_ctx, device_param);
+
+  return cuda_error;
 }
 
 // Make this device the one the runtime's next call acts on. CUDA keeps a context stack per thread
@@ -2335,9 +2380,9 @@ int gidd_to_pw_t (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, c
   const u32 cnt = pw_idx.cnt;
   const u32 len = pw_idx.len;
 
-  // Everything above came out of device memory, and cnt is about to be used as the length of a copy
-  // INTO pw->i, which holds exactly 64 words. Nothing guarantees what was read is a candidate this
-  // run put there: the status display asks for one from its own thread while the cracking thread is
+  // cnt is about to be used as the length of a copy INTO pw->i, which holds exactly 64 words. On the
+  // fallback path nothing guarantees what was read from device memory is a candidate this run put
+  // there: the status display asks for one from its own thread while the cracking thread may be
   // uploading the next batch over the top of it, and a torn read gives an arbitrary cnt.
   //
   // Unbounded, that is not a wrong candidate on the status line, it is a DMA write of cnt * 4 bytes
@@ -2423,8 +2468,8 @@ int gidd_to_pw_t_host (const hc_device_param_t *device_param, const u64 gidd, pw
 // files, so the split can only be seen by accumulating them in one place. The numbers are read as
 // proportions of a whole launch, which is why they are summed rather than sampled.
 //
-// Diagnostic only: the buckets are shared by every device thread without a lock, so a run with more
-// than one unit adds their times together instead of separating them.
+// The buckets intentionally combine all selected device threads. A small process-wide lock keeps
+// that aggregate exact and avoids data races while profiling is enabled.
 
 
 // Set once from --pipeline-stats when the backend starts, so the accounting below stays callable
@@ -2440,11 +2485,73 @@ void pipe_enable (const bool enabled, const bool json)
   g_pipe_json = json;
 }
 
+
+static bool shooter_pipe_enabled;
+static bool shooter_pipe_json;
+
+void pipe_profile_configure (const bool enabled, const bool json)
+{
+  shooter_pipe_enabled = enabled;
+  shooter_pipe_json = json;
+
+  if (enabled == true) g_pipe_flag = true;
+}
+
+void pipe_profile_report (hashcat_ctx_t *hashcat_ctx, const u64 peak_memory_bytes)
+{
+  if (shooter_pipe_enabled == false) return;
+
+  static const char *names[PIPE_SLOTS] = { "feed", "copy", "init", "xfer", "launch", "comp", "take", "other", "sort", "cells", "pwsio", "decomp", "sync" };
+
+  double msec[PIPE_SLOTS] = { 0 };
+  u64 launches = hashcat_ctx->pipe_profile_launches;
+  u64 candidates = hashcat_ctx->pipe_profile_candidates;
+
+  memcpy (msec, hashcat_ctx->pipe_profile_msec, sizeof (msec));
+
+  memset (hashcat_ctx->pipe_profile_msec, 0, sizeof (hashcat_ctx->pipe_profile_msec));
+  hashcat_ctx->pipe_profile_launches = 0;
+  hashcat_ctx->pipe_profile_candidates = 0;
+
+  for (int device_idx = 0; device_idx < hashcat_ctx->backend_ctx->backend_devices_cnt; device_idx++)
+  {
+    const hc_device_param_t *dp = &hashcat_ctx->backend_ctx->devices_param[device_idx];
+
+    launches += dp->pipe_launches;
+    candidates += dp->pipe_cands;
+
+    for (int slot = 0; slot < PIPE_SLOTS; slot++) msec[slot] += dp->pipe_msec[slot];
+  }
+
+  double total = 0;
+
+  for (int slot = PIPE_TOTAL_FIRST; slot < PIPE_TOTAL_END; slot++) total += msec[slot];
+
+  if (shooter_pipe_json == true)
+  {
+    printf ("{\"schema\":\"shooter-stage-profile-v1\",\"launches\":%" PRIu64 ",\"candidates\":%" PRIu64 ",\"measured_pipeline_ms\":%.3f,\"peak_memory_bytes\":%" PRIu64 ",\"stages_ms\":{", launches, candidates, total, peak_memory_bytes);
+
+    for (int slot = 0; slot < PIPE_SLOTS; slot++) printf ("%s\"%s\":%.3f", (slot == 0) ? "" : ",", names[slot], msec[slot]);
+
+    printf ("}}\n");
+
+    return;
+  }
+
+  event_log_info (hashcat_ctx, "Stage Profile:");
+
+  for (int slot = 0; slot < PIPE_SLOTS; slot++) event_log_info (hashcat_ctx, "  %-8s %12.3f ms", names[slot], msec[slot]);
+
+  event_log_info (hashcat_ctx, "  measured %12.3f ms across %" PRIu64 " launches", total, launches);
+  event_log_info (hashcat_ctx, "  peak RAM %12.2f MiB", (double) peak_memory_bytes / (1024.0 * 1024.0));
+  event_log_info (hashcat_ctx, NULL);
+}
+
 static bool pipe_enabled (void)
 {
   static int cache = -1;
 
-  if (g_pipe_flag == true) return true;
+  if ((g_pipe_flag == true) || (shooter_pipe_enabled == true)) return true;
 
   return hc_env_flag ("HASHCAT_PIPE", &cache);
 }
@@ -2542,6 +2649,8 @@ void pipe_launch_done (hc_device_param_t *device_param, const u64 cands)
     device_param->pipe_wall_base = pipe_booked (device_param);
     device_param->pipe_wall_set  = true;
   }
+
+  if ((shooter_pipe_enabled == true) && (getenv ("HASHCAT_PIPE") == NULL)) return;
 
   if ((device_param->pipe_launches % pipe_every ()) != 0) return;
 
@@ -2695,23 +2804,8 @@ void pipe_launch_done (hc_device_param_t *device_param, const u64 cands)
   fprintf (stderr, "\n");
 }
 
-// A fast hash mode has two kernel shapes, and every site that binds, autotunes, self tests or runs one
-// of them has to pick a side. The optimized shape is entered per password length: kernel1 is
-// m00000_s04 up to 16 bytes, kernel2 is _s08 up to 32, kernel3 is _s16 from there up. The pure shape
-// is kernel4 alone, m00000_sxx.
-//
-// OPTI_TYPE_OPTIMIZED_KERNEL on its own does not say which shape is in play: interface.c sets it for a
-// hash mode that has no pure kernel whatever the user asked for, and the device engine binds kernel4
-// even then, because it reads the candidate as an array. So the attack kern has to be asked as well.
-
-bool is_opti_kernel_no_pcfg (const hashcat_ctx_t *hashcat_ctx)
-{
-  if ((hashcat_ctx->hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL) == 0) return false;
-
-  if (hashcat_ctx->user_options_extra->attack_kern == ATTACK_KERN_PCFG) return false;
-
-  return true;
-}
+#undef PIPE_PROFILE_LOCK
+#undef PIPE_PROFILE_UNLOCK
 
 // A slow hash builds a chunk's candidates in the amp kernel, once for all the salts the chunk is tested
 // against. Four modes then convert them to UTF-16 in place. A fast hash builds its candidates inside
@@ -6008,7 +6102,25 @@ int run_copy (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const
     {
       if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
       {
-        if (user_options->attack_mode == ATTACK_MODE_HYBRID)
+        if (user_options->attack_mode == ATTACK_MODE_COMBI)
+        {
+          if (combinator_ctx->combs_mode == COMBINATOR_MODE_BASE_RIGHT)
+          {
+            if (hashconfig->opts_type & OPTS_TYPE_PT_ADD01)
+            {
+              rebuild_pws_compressed_append (device_param, pws_cnt, 0x01);
+            }
+            else if (hashconfig->opts_type & OPTS_TYPE_PT_ADD06)
+            {
+              rebuild_pws_compressed_append (device_param, pws_cnt, 0x06);
+            }
+            else if (hashconfig->opts_type & OPTS_TYPE_PT_ADD80)
+            {
+              rebuild_pws_compressed_append (device_param, pws_cnt, 0x80);
+            }
+          }
+        }
+        else if (user_options->attack_mode == ATTACK_MODE_HYBRID)
         {
           // An optimized kernel is handed a candidate that already carries its padding byte, and the
           // byte belongs to whichever of the five pieces ends the candidate. Two arrangements end on
@@ -6068,7 +6180,8 @@ int run_copy (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const
 
           if (run_kernel_mp (hashcat_ctx, device_param, KERN_RUN_MP, pws_cnt) == -1) return -1;
         }
-        else if (user_options->attack_mode == ATTACK_MODE_HYBRID)
+        else if ((user_options->attack_mode == ATTACK_MODE_COMBI)
+              || (user_options->attack_mode == ATTACK_MODE_HYBRID))
         {
           if (hc_dev_memcpy_h2d (hashcat_ctx, device_param, device_param->d_buf[HC_DEV_BUF_PWS_IDX], 0, device_param->pws_idx, pws_cnt * sizeof (pw_idx_t)) == -1) return -1;
 
@@ -6700,7 +6813,8 @@ static int amp_prepare (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_pa
       }
       else
       {
-        if (user_options_extra->base_source == BASE_SOURCE_MASK)
+        if ((user_options_extra->base_source == BASE_SOURCE_MASK)
+         || (user_options->attack_mode == ATTACK_MODE_COMBI))
         {
           u64 i = 0;
           u64 r = 0;
@@ -7174,7 +7288,9 @@ static int run_cracker_loop (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
   // Back to the first amplifier word, once for this batch. Every salt reads the same amplifier, so it is
   // read once and the chunk is shared.
 
-  if ((user_options_extra->attack_kern == ATTACK_KERN_COMBI) && (user_options_extra->base_source == BASE_SOURCE_MASK))
+  if ((user_options_extra->attack_kern == ATTACK_KERN_COMBI)
+   && ((user_options_extra->base_source == BASE_SOURCE_MASK)
+    || (user_options->attack_mode == ATTACK_MODE_COMBI)))
   {
     if (generic_thread_seek (hashcat_ctx, GENERIC_ROLE_AMP, device_param->device_id, 0) != 0)
     {
@@ -7204,6 +7320,7 @@ static int run_cracker_loop (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
 
     device_param->innerloop_pos  = innerloop_pos;
     device_param->innerloop_left = innerloop_left;
+    device_param->stdout_batch_complete = (innerloop_pos + innerloop_left >= innerloop_cnt);
 
     device_param->kernel_param.il_cnt = innerloop_left;
 
@@ -7273,7 +7390,20 @@ static int run_cracker_loop (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *devi
     // amplifier kernel reads item zero without asking how many there are, and would run on whatever the
     // last chunk left behind.
 
-    if (innerloop_left == 0) continue;
+    if (innerloop_left == 0)
+    {
+      if ((user_options->stdout_flag == true) && (device_param->stdout_batch_complete == true))
+      {
+        if (process_stdout (hashcat_ctx, device_param, 0) == -1)
+        {
+          rc_final = -1;
+
+          break;
+        }
+      }
+
+      continue;
+    }
 
     const u64 launch_cnt = (device_param->amp_base_cnt > 0) ? pws_cnt * innerloop_left : pws_cnt;
 
@@ -7519,6 +7649,76 @@ int run_cracker (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, co
   return rc_final;
 }
 
+#if defined (_WIN)
+static bool shooter_fast_start_cuda_only (hashcat_ctx_t *hashcat_ctx, const int rc_cuda_init, const int rc_nvrtc_init, bool *cuda_api_initialized)
+{
+  const backend_ctx_t  *backend_ctx  = hashcat_ctx->backend_ctx;
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (rc_cuda_init  != 0) return false;
+  if (rc_nvrtc_init != 0) return false;
+
+  if (backend_ctx->cuda == NULL) return false;
+
+  // Keep backend-information output complete. This optimization is for real cracking sessions, not
+  // diagnostics where the user explicitly asked to see every installed runtime and device.
+
+  if (user_options->backend_info > 0) return false;
+
+  // The matching 12-card Windows rig defaults to the one runtime it actually uses. Setting the
+  // variable to zero restores upstream's full HIP/OpenCL probing for diagnostics or mixed hardware.
+
+  const char *fast_start_env = getenv ("SHOOTER_HASHCAT_FAST_START");
+
+  if ((fast_start_env != NULL) && (atoi (fast_start_env) == 0)) return false;
+
+  // CUDA has to be initialized before it can identify the installed devices. Remember that this
+  // happened so the normal initialization point later in backend_ctx_init does not call it twice.
+
+  if (hc_cuInit (hashcat_ctx, 0) == -1)
+  {
+    cuda_close (hashcat_ctx);
+
+    return false;
+  }
+
+  *cuda_api_initialized = true;
+
+  int cuda_devices_cnt = 0;
+
+  if (hc_cuDeviceGetCount (hashcat_ctx, &cuda_devices_cnt) == -1) return false;
+
+  if (cuda_devices_cnt != 12) return false;
+
+  for (int cuda_devices_idx = 0; cuda_devices_idx < cuda_devices_cnt; cuda_devices_idx++)
+  {
+    CUdevice cuda_device;
+
+    if (hc_cuDeviceGet (hashcat_ctx, &cuda_device, cuda_devices_idx) == -1) return false;
+
+    char device_name[HCBUFSIZ_TINY] = { 0 };
+
+    if (hc_cuDeviceGetName (hashcat_ctx, device_name, HCBUFSIZ_TINY, cuda_device) == -1) return false;
+
+    hc_string_trim_leading  (device_name);
+    hc_string_trim_trailing (device_name);
+
+    if (strcmp (device_name, "NVIDIA GeForce RTX 4090") != 0) return false;
+  }
+
+  return true;
+}
+#endif
+
+bool is_opti_kernel_no_pcfg (const hashcat_ctx_t *hashcat_ctx)
+{
+  if ((hashcat_ctx->hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL) == 0) return false;
+
+  if (hashcat_ctx->user_options_extra->attack_kern == ATTACK_KERN_PCFG) return false;
+
+  return true;
+}
+
 int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 {
   backend_ctx_t  *backend_ctx  = hashcat_ctx->backend_ctx;
@@ -7526,6 +7726,7 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
   // The JSON form is selected by --machine-readable (its historic meaning for --pipeline-stats) or
   // by the --json umbrella flag, like the other machine-readable surfaces.
   pipe_enable (hashcat_ctx->user_options->pipeline_stats, (hashcat_ctx->user_options->machine_readable == true) || (hashcat_ctx->user_options->json == true));
+  pipe_profile_configure (hashcat_ctx->user_options->stage_profile || hashcat_ctx->user_options->stage_profile_json, hashcat_ctx->user_options->stage_profile_json);
 
   // Sized for the worst case, every device needing its own four kernels, so a claim never has to
   // grow the table while another thread is walking it.
@@ -7593,7 +7794,8 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
    * Load and map CUDA library calls, then init CUDA
    */
 
-  int rc_cuda_init = -1;
+  int rc_cuda_init  = -1;
+  int rc_nvrtc_init = -1;
 
   if (user_options->backend_ignore_cuda == false)
   {
@@ -7620,7 +7822,7 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
     backend_ctx->nvrtc = nvrtc;
 
-    int rc_nvrtc_init = nvrtc_init (hashcat_ctx);
+    rc_nvrtc_init = nvrtc_init (hashcat_ctx);
 
     if (rc_nvrtc_init == -1)
     {
@@ -7719,13 +7921,25 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
     }
   }
 
+  bool shooter_cuda_only = false;
+  bool cuda_api_initialized = false;
+
+  #if defined (_WIN)
+  shooter_cuda_only = shooter_fast_start_cuda_only (hashcat_ctx, rc_cuda_init, rc_nvrtc_init, &cuda_api_initialized);
+
+  if ((shooter_cuda_only == true) && (user_options->quiet == false))
+  {
+    event_log_info (hashcat_ctx, "Shooter fast-start: using CUDA only for 12 RTX 4090 devices (set SHOOTER_HASHCAT_FAST_START=0 to probe every backend).");
+  }
+  #endif
+
   /**
    * Load and map HIP library calls, then init HIP
    */
 
   int rc_hip_init = -1;
 
-  if (user_options->backend_ignore_hip == false)
+  if ((user_options->backend_ignore_hip == false) && (shooter_cuda_only == false))
   {
     backend_ctx->init_phase = BACKEND_PHASE_HIP;
 
@@ -7934,7 +8148,7 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
   int rc_ocl_init = -1;
 
-  if (user_options->backend_ignore_opencl == false)
+  if ((user_options->backend_ignore_opencl == false) && (shooter_cuda_only == false))
   {
     backend_ctx->init_phase = BACKEND_PHASE_OPENCL;
 
@@ -8022,7 +8236,7 @@ int backend_ctx_init (hashcat_ctx_t *hashcat_ctx)
    * CUDA API: init
    */
 
-  if (backend_ctx->cuda)
+  if ((backend_ctx->cuda) && (cuda_api_initialized == false))
   {
     backend_ctx->init_phase = BACKEND_PHASE_CUDA;
 
@@ -8422,6 +8636,73 @@ void backend_ctx_destroy (hashcat_ctx_t *hashcat_ctx)
   memset (backend_ctx, 0, sizeof (backend_ctx_t));
 }
 
+typedef struct cuda_ctx_init_thread_param
+{
+  hashcat_ctx_t *hashcat_ctx;
+
+  int  tid;
+  bool create_failed;
+
+} cuda_ctx_init_thread_param_t;
+
+#if defined (_WIN)
+HC_API_CALL DWORD thread_cuda_ctx_init (void *p)
+#else
+HC_API_CALL void *thread_cuda_ctx_init (void *p)
+#endif
+{
+  cuda_ctx_init_thread_param_t *thread_param = (cuda_ctx_init_thread_param_t *) p;
+
+  hashcat_ctx_t  *hashcat_ctx  = thread_param->hashcat_ctx;
+  backend_ctx_t  *backend_ctx  = hashcat_ctx->backend_ctx;
+
+  hc_device_param_t *device_param = &backend_ctx->devices_param[thread_param->tid];
+
+  if (device_param->skipped == true) return 0;
+  if (device_param->is_cuda  == false) return 0;
+
+  // cuCtxCreate is the dominant WDDM startup cost on large Windows CUDA rigs.
+  // Each worker owns one device/context, so all physical devices can initialize concurrently.
+
+  if (hc_cuCtxCreate (hashcat_ctx, &device_param->cuda_context, CU_CTX_SCHED_BLOCKING_SYNC, device_param->cuda_device) == -1)
+  {
+    thread_param->create_failed = true;
+
+    device_param->skipped = true;
+
+    return 0;
+  }
+
+  // cuCtxCreate() makes the new context current on the calling thread. Do not
+  // push it a second time: a single pop would leave that duplicate entry on
+  // the thread's context stack and later multi-GPU allocations could target
+  // the wrong device.
+
+  size_t free  = 0;
+  size_t total = 0;
+
+  if (hc_cuMemGetInfo (hashcat_ctx, &free, &total) == -1)
+  {
+    hc_cuCtxPopCurrent (hashcat_ctx, &device_param->cuda_context);
+
+    device_skip (device_param, "cuMemGetInfo() failed");
+
+    return 0;
+  }
+
+  device_param->device_available_mem = (u64) free;
+  device_param->device_available_mem_source = MEM_SOURCE_RUNTIME;
+
+  if (hc_cuCtxPopCurrent (hashcat_ctx, &device_param->cuda_context) == -1)
+  {
+    device_skip (device_param, "cuCtxPopCurrent() failed");
+
+    return 0;
+  }
+
+  return 0;
+}
+
 // Append one physical device to the inventory, in backend device order. Called by each backend before
 // it lets virtualization rewrite its device count, because after that point the count describes a
 // clone list and not the machine.
@@ -8482,6 +8763,8 @@ static void backend_ctx_devices_init_cuda (hashcat_ctx_t *hashcat_ctx, int *virt
     backend_ctx->cuda_devices_cnt = cuda_devices_cnt;
 
     // device specific
+
+    const int cuda_base = *backend_devices_idx;
 
     for (int cuda_devices_idx = 0; cuda_devices_idx < cuda_devices_cnt; cuda_devices_idx++, (*backend_devices_idx)++)
     {
@@ -8894,57 +9177,41 @@ static void backend_ctx_devices_init_cuda (hashcat_ctx_t *hashcat_ctx, int *virt
 
       if ((device_param->skipped == true) && (user_options->backend_info == 0)) continue;
 
-      // one-time init cuda context
+      // Context creation and the available-memory query are deferred until all device metadata is
+      // known, then run concurrently below. The original per-device loop serialized this cost.
+    }
 
-      if (hc_cuCtxCreate (hashcat_ctx, &device_param->cuda_context, CU_CTX_SCHED_BLOCKING_SYNC, device_param->cuda_device) == -1)
+    cuda_ctx_init_thread_param_t *cc_threads_param = (cuda_ctx_init_thread_param_t *) hccalloc (cuda_devices_cnt, sizeof (cuda_ctx_init_thread_param_t));
+    hc_thread_t                  *cc_threads       = (hc_thread_t *)                  hccalloc (cuda_devices_cnt, sizeof (hc_thread_t));
+
+    int cuda_threads_live = 0;
+
+    for (int cuda_devices_idx = 0; cuda_devices_idx < cuda_devices_cnt; cuda_devices_idx++)
+    {
+      cc_threads_param[cuda_devices_idx].hashcat_ctx = hashcat_ctx;
+      cc_threads_param[cuda_devices_idx].tid         = cuda_base + cuda_devices_idx;
+
+      if ((cc_threads != NULL) && hc_thread_create_ok (cc_threads[cuda_threads_live], thread_cuda_ctx_init, &cc_threads_param[cuda_devices_idx]))
       {
+        cuda_threads_live++;
+      }
+      else
+      {
+        thread_cuda_ctx_init (&cc_threads_param[cuda_devices_idx]);
+      }
+    }
+
+    hc_thread_wait (cuda_threads_live, cc_threads);
+
+    for (int cuda_devices_idx = 0; cuda_devices_idx < cuda_devices_cnt; cuda_devices_idx++)
+    {
+      hc_device_param_t *device_param = &devices_param[cuda_base + cuda_devices_idx];
+
+      if (cc_threads_param[cuda_devices_idx].create_failed == true)
+      {
+        backend_ctx->cuda_startup_error = true;
+
         device_skip (device_param, "cuCtxCreate() failed");
-
-        continue;
-      }
-
-      // cuCtxCreate () makes the new context current on this thread as well as creating it, so it
-      // has to come back off before the next device pushes its own. Without this the main thread
-      // finishes enumeration carrying one stale entry per device on its context stack, and every
-      // later push and pop is balanced against that instead of against an empty stack.
-
-      CUcontext cuda_context_unused;
-
-      if (hc_cuCtxPopCurrent (hashcat_ctx, &cuda_context_unused) == -1)
-      {
-        device_skip (device_param, "cuCtxPopCurrent() failed");
-
-        continue;
-      }
-
-      if (hc_cuCtxPushCurrent (hashcat_ctx, device_param->cuda_context) == -1)
-      {
-        device_skip (device_param, "cuCtxPushCurrent() failed");
-
-        continue;
-      }
-
-      // device_available_mem
-
-      size_t free  = 0;
-      size_t total = 0;
-
-      if (hc_cuMemGetInfo (hashcat_ctx, &free, &total) == -1)
-      {
-        device_skip (device_param, "cuMemGetInfo() failed");
-
-        continue;
-      }
-
-      device_param->device_available_mem = (u64) free;
-
-      device_param->device_available_mem_source = MEM_SOURCE_RUNTIME;
-
-      CUcontext cuda_context_popped;
-
-      if (hc_cuCtxPopCurrent (hashcat_ctx, &cuda_context_popped) == -1)
-      {
-        device_skip (device_param, "cuCtxPopCurrent() failed");
 
         continue;
       }
@@ -8960,6 +9227,9 @@ static void backend_ctx_devices_init_cuda (hashcat_ctx_t *hashcat_ctx, int *virt
         cuda_devices_active++;
       }
     }
+
+    hcfree (cc_threads_param);
+    hcfree (cc_threads);
   }
 
   backend_ctx->cuda_devices_cnt     = cuda_devices_cnt;
@@ -11782,6 +12052,18 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx)
   backend_ctx->backend_devices_cnt    = backend_ctx->cuda_devices_cnt    + backend_ctx->hip_devices_cnt    + backend_ctx->metal_devices_cnt    + backend_ctx->opencl_devices_cnt;
   backend_ctx->backend_devices_active = backend_ctx->cuda_devices_active + backend_ctx->hip_devices_active + backend_ctx->metal_devices_active + backend_ctx->opencl_devices_active;
 
+  // A selected CUDA device failing context creation is a failed startup attempt, not an invitation
+  // to run the job on whichever GPUs happened to win the race. In particular, a twelve-card job
+  // must not silently become a six-card job. The combined counts are established first so the normal
+  // session teardown below can destroy every context that the partial attempt did create.
+
+  if (backend_ctx->cuda_startup_error == true)
+  {
+    event_log_warning (hashcat_ctx, "CUDA startup did not initialize every selected device. Discarding the partial attempt before retry.");
+
+    return -1;
+  }
+
   #if defined (__APPLE__)
   // disable Metal devices if at least one OpenCL device is enabled
   if (backend_ctx->opencl_devices_active > 0)
@@ -12647,7 +12929,12 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx)
     device_param->device_available_mem_source_init = device_param->device_available_mem_source;
   }
 
-  backend_ctx->target_msec  = TARGET_MSEC;
+  const double shooter_target_msec[] = { 2, 12, 96, 480 };
+  const u32 workload_profile = user_options->workload_profile;
+
+  backend_ctx->target_msec = ((workload_profile >= 1) && (workload_profile <= 4))
+                          ? shooter_target_msec[workload_profile - 1]
+                          : TARGET_MSEC;
 
   backend_ctx->kernel_build_id = KERNEL_BUILD_ID;
 
@@ -12674,26 +12961,20 @@ int backend_ctx_devices_init (hashcat_ctx_t *hashcat_ctx)
   return 0;
 }
 
-void backend_ctx_devices_destroy (hashcat_ctx_t *hashcat_ctx)
+#if defined (_WIN)
+HC_API_CALL DWORD thread_backend_ctx_device_destroy (void *p)
+#else
+HC_API_CALL void *thread_backend_ctx_device_destroy (void *p)
+#endif
 {
+  thread_param_t *thread_param = (thread_param_t *) p;
+
+  hashcat_ctx_t *hashcat_ctx = thread_param->hashcat_ctx;
   backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
 
-  if (backend_ctx->enabled == false) return;
+  hc_device_param_t *device_param = &backend_ctx->devices_param[thread_param->tid];
 
-  for (u32 opencl_platforms_idx = 0; opencl_platforms_idx < backend_ctx->opencl_platforms_cnt; opencl_platforms_idx++)
   {
-    hcfree (backend_ctx->opencl_platforms_devices[opencl_platforms_idx]);
-    hcfree (backend_ctx->opencl_platforms_name[opencl_platforms_idx]);
-    hcfree (backend_ctx->opencl_platforms_vendor[opencl_platforms_idx]);
-    hcfree (backend_ctx->opencl_platforms_version[opencl_platforms_idx]);
-  }
-
-  // one-time release context/command-queue from all runtimes
-
-  for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
-  {
-    hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
-
     hcfree (device_param->device_name);
 
     if (device_param->is_cuda == true)
@@ -12750,6 +13031,67 @@ void backend_ctx_devices_destroy (hashcat_ctx_t *hashcat_ctx)
       }
     }
   }
+
+  return 0;
+}
+
+static void pipe_profile_snapshot (hashcat_ctx_t *hashcat_ctx)
+{
+  backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+
+  // Goodbye runs after device and backend destruction. Retain its profile in the owning context.
+  for (int device_idx = 0; device_idx < backend_ctx->backend_devices_cnt; device_idx++)
+  {
+    hc_device_param_t *dp = &backend_ctx->devices_param[device_idx];
+
+    hashcat_ctx->pipe_profile_launches += dp->pipe_launches;
+    hashcat_ctx->pipe_profile_candidates += dp->pipe_cands;
+    dp->pipe_launches = 0;
+    dp->pipe_cands = 0;
+
+    for (int slot = 0; slot < PIPE_SLOTS; slot++)
+    {
+      hashcat_ctx->pipe_profile_msec[slot] += dp->pipe_msec[slot];
+      dp->pipe_msec[slot] = 0;
+    }
+  }
+
+}
+
+void backend_ctx_devices_destroy (hashcat_ctx_t *hashcat_ctx)
+{
+  backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+
+  if (backend_ctx->enabled == false) return;
+
+  pipe_profile_snapshot (hashcat_ctx);
+
+  for (u32 opencl_platforms_idx = 0; opencl_platforms_idx < backend_ctx->opencl_platforms_cnt; opencl_platforms_idx++)
+  {
+    hcfree (backend_ctx->opencl_platforms_devices[opencl_platforms_idx]);
+    hcfree (backend_ctx->opencl_platforms_name[opencl_platforms_idx]);
+    hcfree (backend_ctx->opencl_platforms_vendor[opencl_platforms_idx]);
+    hcfree (backend_ctx->opencl_platforms_version[opencl_platforms_idx]);
+  }
+
+  // Context and command-queue destruction is independent per device. Overlap the WDDM driver
+  // latency instead of waiting for twelve serial cuCtxDestroy calls.
+
+  thread_param_t *dd_threads_param = (thread_param_t *) hccalloc (backend_ctx->backend_devices_cnt, sizeof (thread_param_t));
+  hc_thread_t    *dd_threads       = (hc_thread_t *)    hccalloc (backend_ctx->backend_devices_cnt, sizeof (hc_thread_t));
+
+  for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
+  {
+    dd_threads_param[backend_devices_idx].hashcat_ctx = hashcat_ctx;
+    dd_threads_param[backend_devices_idx].tid         = backend_devices_idx;
+
+    hc_thread_create (dd_threads[backend_devices_idx], thread_backend_ctx_device_destroy, &dd_threads_param[backend_devices_idx]);
+  }
+
+  hc_thread_wait (backend_ctx->backend_devices_cnt, dd_threads);
+
+  hcfree (dd_threads_param);
+  hcfree (dd_threads);
 
   backend_ctx->backend_devices_cnt    = 0;
   backend_ctx->backend_devices_active = 0;
@@ -14721,8 +15063,9 @@ static int backend_session_setup_kernel_shared (hashcat_ctx_t *hashcat_ctx, hc_d
 
 static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, int kern_type)
 {
-  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
-  const user_options_t *user_options = hashcat_ctx->user_options;
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
   if (device_param->is_opencl == true)
   {
@@ -14942,6 +15285,9 @@ static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_de
   if (user_options->slow_candidates == true)
   {
   }
+  else if (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)
+  {
+  }
   else
   {
     if (user_options->attack_mode == ATTACK_MODE_BF)
@@ -15016,17 +15362,49 @@ static int backend_session_setup_kernel_types (hashcat_ctx_t *hashcat_ctx, hc_de
 #if defined (__APPLE__)
 #endif // __APPLE__
 
-void backend_session_context_reset (hashcat_ctx_t *hashcat_ctx)
+static int shooter_cuda_launch_host_release (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param)
 {
-  // workaround for context bug (CUDA)
-  // unclear if needded for other runtimes too
-  // can be reproduced by setting src/benchmark.c to only: 17200, 15700, -1 and then -b
-  // reason is that the spilling buffer is not free'd by the runtime after use and we have no control over this buffer
-  // dropping the context seem to release it
+  if ((device_param->launch_param_host == NULL) && (device_param->launch_result_host == NULL)) return 0;
 
+  if (hc_dev_bind (hashcat_ctx, device_param) == -1) return -1;
+
+  int rc = 0;
+
+  if (device_param->launch_param_host != NULL)
+  {
+    if (hc_cuMemFreeHost (hashcat_ctx, device_param->launch_param_host) == -1)
+    {
+      rc = -1;
+    }
+    else
+    {
+      device_param->launch_param_host = NULL;
+    }
+  }
+
+  if (device_param->launch_result_host != NULL)
+  {
+    if (hc_cuMemFreeHost (hashcat_ctx, device_param->launch_result_host) == -1)
+    {
+      rc = -1;
+    }
+    else
+    {
+      device_param->launch_result_host = NULL;
+    }
+  }
+
+  if (hc_dev_unbind (hashcat_ctx, device_param) == -1) rc = -1;
+
+  return rc;
+}
+
+int backend_session_context_reset (hashcat_ctx_t *hashcat_ctx)
+{
   backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+  int rc = 0;
 
-  if (backend_ctx->enabled == false) return;
+  if (backend_ctx->enabled == false) return 0;
 
   for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
   {
@@ -15036,7 +15414,30 @@ void backend_session_context_reset (hashcat_ctx_t *hashcat_ctx)
 
     if (device_param->is_cuda == true)
     {
-      hc_cuCtxDestroy (hashcat_ctx, device_param->cuda_context);
+      if (shooter_cuda_launch_host_release (hashcat_ctx, device_param) == -1)
+      {
+        rc = -1;
+
+        continue;
+      }
+
+      if (hc_cuCtxDestroy (hashcat_ctx, device_param->cuda_context) == -1)
+      {
+        rc = -1;
+
+        continue;
+      }
+
+      memset (device_param->cuda_module, 0, sizeof (device_param->cuda_module));
+      memset (device_param->cuda_function, 0, sizeof (device_param->cuda_function));
+      memset (device_param->d_buf, 0, sizeof (device_param->d_buf));
+      memset (device_param->d_pcfg_pool, 0, sizeof (device_param->d_pcfg_pool));
+      device_param->cuda_stream = NULL;
+      device_param->cuda_event1 = NULL;
+      device_param->cuda_event2 = NULL;
+      device_param->cuda_event3 = NULL;
+      device_param->cuda_event_done = NULL;
+      device_param->launch_result_valid = false;
 
       device_param->cuda_context = NULL;
 
@@ -15050,6 +15451,7 @@ void backend_session_context_reset (hashcat_ctx_t *hashcat_ctx)
 
         backend_ctx->cuda_devices_active--;
         backend_ctx->backend_devices_active--;
+        rc = -1;
 
         continue;
       }
@@ -15060,9 +15462,18 @@ void backend_session_context_reset (hashcat_ctx_t *hashcat_ctx)
 
       CUcontext cuda_context_unused;
 
-      hc_cuCtxPopCurrent (hashcat_ctx, &cuda_context_unused);
+      if (hc_cuCtxPopCurrent (hashcat_ctx, &cuda_context_unused) == -1)
+      {
+        device_skip (device_param, "cuCtxPopCurrent() failed");
+        backend_ctx->cuda_devices_active--;
+        backend_ctx->backend_devices_active--;
+        rc = -1;
+      }
+
     }
   }
+
+  return rc;
 }
 
 // Set HASHCAT_MEMORY to print how the per-device memory budget was spent. It answers the question a
@@ -15537,6 +15948,8 @@ static __attribute__ ((format (__MINGW_PRINTF_FORMAT, 4, 5))) void build_options
 
 int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 {
+  const u64 host_staging_cap = shooter_host_staging_cap (hashcat_ctx);
+
   const bitmap_ctx_t         *bitmap_ctx          = hashcat_ctx->bitmap_ctx;
   const folder_config_t      *folder_config       = hashcat_ctx->folder_config;
   const hashconfig_t         *hashconfig          = hashcat_ctx->hashconfig;
@@ -15702,7 +16115,11 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
         #endif
         if (device_param->is_opencl == true) memcpy (runtime_name, "OpenCL", 6);
 
-        event_log_warning (hashcat_ctx, "* Device #%u: Skipping (hash-mode %u)", device_id + 1, hashconfig->hash_mode);
+        char hash_mode_buf[16];
+
+        hash_mode_to_string (hashconfig->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
+        event_log_warning (hashcat_ctx, "* Device #%u: Skipping (hash-mode %s)", device_id + 1, hash_mode_buf);
         event_log_warning (hashcat_ctx, "             This is due to a known %s runtime and/or device driver issue (not a hashcat issue)", runtime_name);
         event_log_warning (hashcat_ctx, "             You can use --force to override, but do not report related errors.");
         event_log_warning (hashcat_ctx, NULL);
@@ -15789,7 +16206,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
 
         const bool mem_is_measured = (device_param->device_available_mem_source != MEM_SOURCE_UNKNOWN);
 
-        if (mem_is_measured == false)
+        if ((mem_is_measured == false) && (user_options->backend_devices_keepfree == 0))
         {
           const u64 device_available_mem_sav = device_param->device_available_mem;
 
@@ -17277,7 +17694,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     }
     else
     {
-      if ((user_options->attack_mode != ATTACK_MODE_STRAIGHT) && (user_options->attack_mode != ATTACK_MODE_GENERIC) && (user_options->attack_mode != ATTACK_MODE_ASSOCIATION))
+      if (user_options_extra->attack_kern != ATTACK_KERN_STRAIGHT)
       {
         /**
          * kernel mp source filename
@@ -18175,9 +18592,7 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     // this is required because inside the kernels there is this:
     // __local pw_t s_pws[64];
 
-    if ((user_options->attack_mode == ATTACK_MODE_STRAIGHT)
-     || (user_options->attack_mode == ATTACK_MODE_GENERIC)
-     || (user_options->attack_mode == ATTACK_MODE_ASSOCIATION)
+    if ((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)
      || (user_options->slow_candidates == true))
     {
       if (hashconfig->attack_exec == ATTACK_EXEC_INSIDE_KERNEL)
@@ -18278,12 +18693,16 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
       accel_limit_host = MIN (accel_limit_host, GiB8);
     }
 
+    if (host_staging_cap > 0) accel_limit_host = MIN (accel_limit_host, host_staging_cap);
+
     // device_available_mem belongs to the physical device, so every clone sharing it has to budget
     // against its own share rather than against the whole. accel_limit_host above already divides for
     // the same reason. Without this a bridge with ten units passes ten independent checks and then the
     // sum, which nothing ever computes, is what runs the machine out of memory.
 
     const u32 device_sharers = backend_device_sharers (backend_ctx, device_param);
+
+    device_param->device_available_mem = (device_param->device_available_mem * (100 - user_options->backend_devices_keepfree)) / 100;
 
     const u64 device_available_mem_share = device_param->device_available_mem / device_sharers;
 
@@ -19031,9 +19450,6 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     {
       pw_batch_t *slot = &device_param->pws_slot[slot_pos];
 
-      slot->pws_comp   = (u32 *)         hcmalloc (size_pws_comp);
-      slot->pws_idx    = (pw_idx_t *)    hcmalloc (size_pws_idx);
-      slot->pws_base   = (pw_pre_t *)    hcmalloc (size_pws_base);
       slot->pcfg_cells = (pcfg_cell_t *) hcmalloc (size_pcfg_cells);
       slot->pcfg_wmap  = (u32 *)         hcmalloc (size_pcfg_wmap);
 
@@ -19232,7 +19648,44 @@ int backend_session_begin (hashcat_ctx_t *hashcat_ctx)
     EVENT_DATA (EVENT_BACKEND_DEVICE_INIT_POST, &backend_devices_idx, sizeof (int));
   }
 
+
   int rc = 0;
+  const int count = backend_ctx->backend_devices_cnt;
+  backend_host_staging_thread_param_t *host_threads_param = (backend_host_staging_thread_param_t *) hccalloc (count, sizeof (*host_threads_param));
+  hc_thread_t *host_threads = (hc_thread_t *) hccalloc (count, sizeof (hc_thread_t));
+  int host_live = 0;
+
+  if (host_threads_param == NULL)
+  {
+    hcfree (host_threads);
+
+    return -1;
+  }
+
+  for (int i = 0; i < count; i++)
+  {
+    host_threads_param[i].hashcat_ctx = hashcat_ctx;
+    host_threads_param[i].tid = i;
+
+    if ((host_threads != NULL) && hc_thread_create_ok (host_threads[host_live], thread_backend_host_staging_init, &host_threads_param[i]))
+    {
+      host_live++;
+    }
+    else
+    {
+      thread_backend_host_staging_init (&host_threads_param[i]);
+    }
+  }
+
+  hc_thread_wait (host_live, host_threads);
+
+  for (int i = 0; i < count; i++)
+  {
+    if (host_threads_param[i].rc == -1) rc = -1;
+  }
+
+  hcfree (host_threads_param);
+  hcfree (host_threads);
 
   backend_ctx->memory_hit_warning    = (backend_memory_hit_warnings    == backend_ctx->backend_devices_active);
   backend_ctx->runtime_skip_warning  = (backend_runtime_skip_warnings  == backend_ctx->backend_devices_active);
@@ -19340,19 +19793,247 @@ void backend_session_pin_cells (hashcat_ctx_t *hashcat_ctx)
   }
 }
 
+
+#if defined (_WIN)
+static HC_API_CALL DWORD thread_backend_session_destroy (void *p)
+#else
+static HC_API_CALL void *thread_backend_session_destroy (void *p)
+#endif
+{
+  thread_param_t *param = (thread_param_t *) p;
+  hashcat_ctx_t *hashcat_ctx = param->hashcat_ctx;
+  backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
+  const int backend_devices_idx = param->tid;
+  hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
+
+  // A device that failed its autotune sat out the rest of this session only. It gives back what
+  // the session gave it, and the next session, one per hash mode in a benchmark, tunes it again.
+
+  if (device_param->skipped == true) return 0;
+
+  hcfree_bridge_aligned (device_param->h_tmps);
+
+  for (int slot_pos = 0; slot_pos < PW_PIPE_SLOTS; slot_pos++)
+  {
+    pw_batch_t *slot = &device_param->pws_slot[slot_pos];
+
+    hcfree (slot->pws_comp);
+    hcfree (slot->pws_idx);
+    hcfree (slot->pws_base);
+    hcfree (slot->pcfg_wmap);
+
+    // A page locked one goes back further down, where its context is current.
+
+    if (slot->pcfg_cells_pinned == false) hcfree (slot->pcfg_cells);
+  }
+
+  hcfree (device_param->pws_pre_buf);
+  hcfree (device_param->pws_sort_idx);
+  hcfree (device_param->pws_sort_map);
+  hcfree (device_param->combs_buf);
+  hcfree (device_param->hooks_buf);
+  hcfree (device_param->scratch_buf);
+  #ifdef WITH_BRAIN
+  hcfree (device_param->brain_link_in_buf);
+  hcfree (device_param->brain_link_out_buf);
+  #endif
+
+  // CUDA's frees are driver calls against this device, and this is the main thread, which carries
+  // no context of its own now that enumeration balances its own stack. Without the push they free
+  // the wrong device or nothing at all, and they would not say so: every one of them discards its
+  // return.
+
+  if (device_param->is_cuda == true)
+  {
+    if (hc_cuCtxPushCurrent (hashcat_ctx, device_param->cuda_context) == -1) return 0;
+  }
+
+  pcfg_cells_unpin (hashcat_ctx, device_param);
+
+  // Every buffer the session allocated, released by slot. This list and the one that allocates
+  // them used to be written out per backend, and a buffer that reached one and not the other was a
+  // leak with no sign of it.
+
+  for (u32 i = 0; i < HC_DEV_BUF_CNT; i++)
+  {
+    if (device_param->d_buf_borrowed[i] == true)
+    {
+      // Constant memory inside the built program rather than an allocation of ours. The unload
+      // below releases it. Clear the handle all the same, so no read lands in a module that has
+      // been unloaded.
+
+      memset (&device_param->d_buf[i], 0, sizeof (device_param->d_buf[i]));
+
+      continue;
+    }
+
+    hc_dev_mem_free (hashcat_ctx, device_param, &device_param->d_buf[i]);
+  }
+
+  for (u32 i = 0; i < PCFG_POOL_PARTS; i++)
+  {
+    hc_dev_mem_free (hashcat_ctx, device_param, &device_param->d_pcfg_pool[i]);
+  }
+
+  memset (device_param->d_buf_borrowed, 0, sizeof (device_param->d_buf_borrowed));
+
+  // What is left is the runtime's own objects, and those have no shared shape: a stream, events and
+  // the pinned launch memory on CUDA and HIP, a library and a pipeline per kernel on Metal, a program
+  // and a kernel object and the mapped launch buffer on OpenCL.
+
+  if (device_param->is_cuda == true)
+  {
+    hc_cuEventDestroyPtr  (hashcat_ctx, &device_param->cuda_event1);
+    hc_cuEventDestroyPtr  (hashcat_ctx, &device_param->cuda_event2);
+    hc_cuEventDestroyPtr  (hashcat_ctx, &device_param->cuda_event3);
+    hc_cuEventDestroyPtr  (hashcat_ctx, &device_param->cuda_event_done);
+
+    if (device_param->launch_param_host  != NULL) hc_cuMemFreeHost (hashcat_ctx, device_param->launch_param_host);
+    if (device_param->launch_result_host != NULL) hc_cuMemFreeHost (hashcat_ctx, device_param->launch_result_host);
+
+    device_param->launch_param_host   = NULL;
+    device_param->launch_result_host  = NULL;
+    device_param->launch_result_valid = false;
+
+    hc_cuStreamDestroyPtr (hashcat_ctx, &device_param->cuda_stream);
+
+    for (u32 i = 0; i < HC_DEV_PROGRAM_CNT; i++)
+    {
+      hc_cuModuleUnloadPtr (hashcat_ctx, &device_param->cuda_module[i]);
+    }
+
+    memset (device_param->cuda_function, 0, sizeof (device_param->cuda_function));
+
+    //if (device_param->cuda_context)         hc_cuCtxDestroy (hashcat_ctx, device_param->cuda_context);
+    //device_param->cuda_context              = NULL;
+
+    // The pop goes into a local. device_param->cuda_context is written by thread_calc () from its
+    // own thread, so a second writer here would be two threads racing on hashcat's own handle.
+
+    CUcontext cuda_context_unused;
+
+    hc_cuCtxPopCurrent (hashcat_ctx, &cuda_context_unused);
+  }
+
+  if (device_param->is_hip == true)
+  {
+    hc_hipEventDestroyPtr  (hashcat_ctx, &device_param->hip_event1);
+    hc_hipEventDestroyPtr  (hashcat_ctx, &device_param->hip_event2);
+    hc_hipEventDestroyPtr  (hashcat_ctx, &device_param->hip_event3);
+    hc_hipEventDestroyPtr  (hashcat_ctx, &device_param->hip_event_done);
+
+    if (device_param->launch_param_host  != NULL) hc_hipHostFree (hashcat_ctx, device_param->launch_param_host);
+    if (device_param->launch_result_host != NULL) hc_hipHostFree (hashcat_ctx, device_param->launch_result_host);
+
+    device_param->launch_param_host   = NULL;
+    device_param->launch_result_host  = NULL;
+    device_param->launch_result_valid = false;
+
+    hc_hipStreamDestroyPtr (hashcat_ctx, &device_param->hip_stream);
+
+    for (u32 i = 0; i < HC_DEV_PROGRAM_CNT; i++)
+    {
+      hc_hipModuleUnloadPtr (hashcat_ctx, &device_param->hip_module[i]);
+    }
+
+    memset (device_param->hip_function, 0, sizeof (device_param->hip_function));
+  }
+
+  #if defined (__APPLE__)
+  if (device_param->is_metal == true)
+  {
+    for (u32 i = 0; i < HC_DEV_KERN_CNT; i++)
+    {
+      hc_mtlReleasePipeline (hashcat_ctx, &device_param->metal_pipeline[i]);
+      hc_mtlReleaseFunction (hashcat_ctx, &device_param->metal_function[i]);
+    }
+
+    for (u32 i = 0; i < HC_DEV_PROGRAM_CNT; i++)
+    {
+      hc_mtlArchiveRelease (hashcat_ctx, device_param, i);
+
+      hc_mtlReleaseLibrary (hashcat_ctx, &device_param->metal_library[i]);
+    }
+  }
+  #endif // __APPLE__
+
+  if (device_param->is_opencl == true)
+  {
+    if (device_param->opencl_launch_buf != NULL)
+    {
+      hc_clEnqueueUnmapMemObject (hashcat_ctx, device_param->opencl_command_queue, device_param->opencl_launch_buf, device_param->launch_result_host, 0, NULL, NULL);
+
+      hc_clReleaseMemObjectPtr (hashcat_ctx, &device_param->opencl_launch_buf);
+    }
+
+    device_param->launch_param_host   = NULL;
+    device_param->launch_result_host  = NULL;
+    device_param->launch_result_valid = false;
+
+    for (u32 i = 0; i < HC_DEV_KERN_CNT; i++)
+    {
+      hc_clReleaseKernelPtr (hashcat_ctx, &device_param->opencl_kernel[i]);
+    }
+
+    for (u32 i = 0; i < HC_DEV_PROGRAM_CNT; i++)
+    {
+      hc_clReleaseProgramPtr (hashcat_ctx, &device_param->opencl_program[i]);
+    }
+
+    //if (device_param->opencl_command_queue) hc_clReleaseCommandQueue (hashcat_ctx, device_param->opencl_command_queue);
+    //if (device_param->opencl_context)  hc_clReleaseContext (hashcat_ctx, device_param->opencl_context);
+
+    //device_param->opencl_command_queue = NULL;
+    //device_param->opencl_context       = NULL;
+  }
+
+  for (int slot_pos = 0; slot_pos < PW_PIPE_SLOTS; slot_pos++)
+  {
+    pw_batch_t *slot = &device_param->pws_slot[slot_pos];
+
+    slot->pws_comp          = NULL;
+    slot->pws_idx           = NULL;
+    slot->pws_base          = NULL;
+    slot->pcfg_cells        = NULL;
+    slot->pcfg_cells_pinned = false;
+    slot->pcfg_cells_clmem  = NULL;
+    slot->pcfg_cells_size   = 0;
+    slot->pcfg_wmap         = NULL;
+  }
+
+  device_param->h_tmps              = NULL;
+  device_param->pws_comp            = NULL;
+  device_param->pws_idx             = NULL;
+  device_param->pws_pre_buf         = NULL;
+  device_param->pws_base_buf        = NULL;
+  device_param->pws_sort_idx        = NULL;
+  device_param->pws_sort_map        = NULL;
+  device_param->pws_sort_cnt        = 0;
+  device_param->combs_buf           = NULL;
+  device_param->pcfg_cells_buf      = NULL;
+  device_param->hooks_buf           = NULL;
+  device_param->scratch_buf         = NULL;
+  #ifdef WITH_BRAIN
+  device_param->brain_link_in_buf   = NULL;
+  device_param->brain_link_out_buf  = NULL;
+  #endif
+
+  return 0;
+}
+
 void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
 {
   backend_ctx_t *backend_ctx = hashcat_ctx->backend_ctx;
 
   if (backend_ctx->enabled == false) return;
 
+  thread_param_t *params = (thread_param_t *) hccalloc (backend_ctx->backend_devices_cnt, sizeof (thread_param_t));
+  hc_thread_t *threads = (hc_thread_t *) hccalloc (backend_ctx->backend_devices_cnt, sizeof (hc_thread_t));
+  int live = 0;
+
   for (int backend_devices_idx = 0; backend_devices_idx < backend_ctx->backend_devices_cnt; backend_devices_idx++)
   {
     hc_device_param_t *device_param = &backend_ctx->devices_param[backend_devices_idx];
-
-    // A device that failed its autotune sat out the rest of this session only. It gives back what
-    // the session gave it, and the next session, one per hash mode in a benchmark, tunes it again.
-
     if (device_param->skipped_autotune == true)
     {
       device_param->skipped          = false;
@@ -19366,13 +20047,10 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
       backend_ctx->backend_devices_active++;
     }
 
-    if (device_param->skipped == true) continue;
 
-    hcfree_bridge_aligned (device_param->h_tmps);
-
-    for (int slot_pos = 0; slot_pos < PW_PIPE_SLOTS; slot_pos++)
+    if (params == NULL)
     {
-      pw_batch_t *slot = &device_param->pws_slot[slot_pos];
+      thread_param_t fallback;
 
       hcfree (slot->pws_comp);
       hcfree (slot->pws_idx);
@@ -19380,9 +20058,12 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
       hcfree (slot->pcfg_wmap);
       hcfree (slot->runs.buf);
 
-      // A page locked one goes back further down, where its context is current.
+      fallback.hashcat_ctx = hashcat_ctx;
+      fallback.tid = backend_devices_idx;
 
-      if (slot->pcfg_cells_pinned == false) hcfree (slot->pcfg_cells);
+      thread_backend_session_destroy (&fallback);
+
+      continue;
     }
 
     hcfree (device_param->pws_pre_buf);
@@ -19414,29 +20095,11 @@ void backend_session_destroy (hashcat_ctx_t *hashcat_ctx)
 
     if (device_param->is_cuda == true)
     {
-      if (hc_cuCtxPushCurrent (hashcat_ctx, device_param->cuda_context) == -1) continue;
+      live++;
     }
-
-    pcfg_cells_unpin (hashcat_ctx, device_param);
-
-    // Every buffer the session allocated, released by slot. This list and the one that allocates
-    // them used to be written out per backend, and a buffer that reached one and not the other was a
-    // leak with no sign of it.
-
-    for (u32 i = 0; i < HC_DEV_BUF_CNT; i++)
+    else
     {
-      if (device_param->d_buf_borrowed[i] == true)
-      {
-        // Constant memory inside the built program rather than an allocation of ours. The unload
-        // below releases it. Clear the handle all the same, so no read lands in a module that has
-        // been unloaded.
-
-        memset (&device_param->d_buf[i], 0, sizeof (device_param->d_buf[i]));
-
-        continue;
-      }
-
-      hc_dev_mem_free (hashcat_ctx, device_param, &device_param->d_buf[i]);
+      thread_backend_session_destroy (&params[backend_devices_idx]);
     }
 
     for (u32 i = 0; i < PCFG_POOL_PARTS; i++)
@@ -19646,7 +20309,9 @@ void backend_session_reset (hashcat_ctx_t *hashcat_ctx)
     device_param->innerloop_pos   = 0;
     device_param->innerloop_left  = 0;
 
-    // some more resets:
+    // Reset only the batch metadata that candidate construction reads. pw_add() overwrites every
+    // compressed-password byte that is uploaded and only uploads that written prefix, so clearing
+    // the full staging area here merely faults tens of gigabytes of zero pages into RAM on this rig.
 
     // pws_comp and pws_idx are staging buffers: the producer writes every entry it is going to hand
     // over and pws_cnt says how many that is, so nothing downstream reads a slot the producer did

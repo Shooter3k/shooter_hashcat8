@@ -16,6 +16,7 @@
 #include "locking.h"
 #include "shared.h"
 #include "path.h"
+#include "folder.h"
 #include "potfile.h"
 #include "status_rc.h"
 #include "memchr.h"
@@ -24,10 +25,25 @@
 
 static const char MASKED_PLAIN[] = "[notfound]";
 
+#define POTFILE_HASH_PREFIX_BITS    16
+#define POTFILE_HASH_PREFIX_BUCKETS (1U << POTFILE_HASH_PREFIX_BITS)
+#define POTFILE_HASH_PREFIX_MINIMUM (1U << 16)
+
+// how long potfile_ensure_exists() keeps trying before giving up; a transient
+// "No such file or directory" (drive blip, folder briefly moved by maintenance)
+// must not abort the run
+#define POTFILE_ENSURE_ATTEMPTS     5
+#define POTFILE_ENSURE_RETRY_US     300000
+
 // get rid of this later
 int sort_by_hash         (const void *v1, const void *v2, void *v3);
 int sort_by_hash_no_salt (const void *v1, const void *v2, void *v3);
 // get rid of this later
+
+
+
+
+
 
 // this function is for potfile comparison where the potfile does not contain all the
 // information requires to do a true sort_by_hash() bsearch
@@ -197,6 +213,84 @@ void potfile_destroy (hashcat_ctx_t *hashcat_ctx)
   memset (potfile_ctx, 0, sizeof (potfile_ctx_t));
 }
 
+// create every missing parent directory of "path". Both '/' and '\' count as
+// separators so Windows paths work unchanged. A bare drive prefix ("M:") is a
+// drive, not a directory, and always exists, so it is never created; the same
+// applies to the root and share of a UNC path, which must already exist.
+static int potfile_ensure_parent_dirs (const char *path)
+{
+  const size_t len = strlen (path);
+
+  const bool is_unc = (len >= 2 && path[0] == '\\' && path[1] == '\\');
+
+  for (size_t i = 1; i < len; i++)
+  {
+    if (path[i] != '/' && path[i] != '\\') continue;
+
+    size_t sep_count = 0;
+
+    for (size_t j = 0; j < i; j++)
+    {
+      if (path[j] == '/' || path[j] == '\\') sep_count++;
+    }
+
+    // "M:" is not a directory, and the UNC root/share must already exist
+    if ((i == 2 && path[1] == ':') || (is_unc && sep_count <= 2)) continue;
+
+    char *prefix = (char *) hcmalloc (i + 1);
+
+    memcpy (prefix, path, i);
+    prefix[i] = 0;
+
+    if (hc_mkdir (prefix, 0700) == -1 && errno != EEXIST)
+    {
+      hcfree (prefix);
+
+      return -1;
+    }
+
+    hcfree (prefix);
+  }
+
+  return 0;
+}
+
+// a missing potfile is never an error: open it in append mode, which creates the
+// file when needed, and create its parent directories first if they are missing.
+// The file is left in place so that every later read or write pass can always find
+// it, regardless of whether a previous run created it. A bounded retry absorbs
+// transient "No such file or directory" states instead of aborting the run.
+int potfile_ensure_exists (hashcat_ctx_t *hashcat_ctx)
+{
+  const potfile_ctx_t *potfile_ctx = hashcat_ctx->potfile_ctx;
+
+  for (int attempt = 0; attempt < POTFILE_ENSURE_ATTEMPTS; attempt++)
+  {
+    HCFILE fp;
+
+    memset (&fp, 0, sizeof (HCFILE));
+
+    if (hc_fopen (&fp, potfile_ctx->filename, "ab") == true)
+    {
+      hc_fclose (&fp);
+
+      return 0;
+    }
+
+    // only a missing path is worth retrying; other errors (permissions, ...) are final
+    if (errno != ENOENT) return -1;
+
+    if (potfile_ensure_parent_dirs (potfile_ctx->filename) == -1 && errno != ENOENT)
+    {
+      return -1;
+    }
+
+    if (attempt + 1 < POTFILE_ENSURE_ATTEMPTS) usleep (POTFILE_ENSURE_RETRY_US);
+  }
+
+  return -1;
+}
+
 int potfile_read_open (hashcat_ctx_t *hashcat_ctx)
 {
   const hashconfig_t  *hashconfig  = hashcat_ctx->hashconfig;
@@ -208,9 +302,21 @@ int potfile_read_open (hashcat_ctx_t *hashcat_ctx)
 
   if (hc_fopen (&potfile_ctx->fp, potfile_ctx->filename, "rb") == false)
   {
-    event_log_error (hashcat_ctx, "%s: %s", potfile_ctx->filename, hc_fopen_strerror ());
+    // a missing potfile is not an error: create it in append mode (which also
+    // creates the parent directories) and open it again for reading
+    if (errno != ENOENT || potfile_ensure_exists (hashcat_ctx) == -1)
+    {
+      event_log_error (hashcat_ctx, "%s: %s", potfile_ctx->filename, strerror (errno));
 
-    return -1;
+      return -1;
+    }
+
+    if (hc_fopen (&potfile_ctx->fp, potfile_ctx->filename, "rb") == false)
+    {
+      event_log_error (hashcat_ctx, "%s: %s", potfile_ctx->filename, strerror (errno));
+
+      return -1;
+    }
   }
 
   return 0;
@@ -259,11 +365,23 @@ int potfile_write_open (hashcat_ctx_t *hashcat_ctx)
 
   if (hashconfig->potfile_disable == true) return 0;
 
+  // append mode creates the file itself, so a failure here means the parent
+  // directories are missing: create them and try again
   if (hc_fopen (&potfile_ctx->fp, potfile_ctx->filename, "ab") == false)
   {
-    event_log_error (hashcat_ctx, "%s: %s", potfile_ctx->filename, hc_fopen_strerror ());
+    if (errno != ENOENT || potfile_ensure_exists (hashcat_ctx) == -1)
+    {
+      event_log_error (hashcat_ctx, "%s: %s", potfile_ctx->filename, strerror (errno));
 
-    return -1;
+      return -1;
+    }
+
+    if (hc_fopen (&potfile_ctx->fp, potfile_ctx->filename, "ab") == false)
+    {
+      event_log_error (hashcat_ctx, "%s: %s", potfile_ctx->filename, strerror (errno));
+
+      return -1;
+    }
   }
 
   return 0;
@@ -336,6 +454,7 @@ int potfile_write_close (hashcat_ctx_t *hashcat_ctx)
 int potfile_write_append (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const int out_len, u8 *plain_ptr, unsigned int plain_len)
 {
   const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
+  const user_options_t *user_options = hashcat_ctx->user_options;
         potfile_ctx_t  *potfile_ctx  = hashcat_ctx->potfile_ctx;
 
   if (potfile_ctx->enabled == false) return 0;
@@ -350,6 +469,19 @@ int potfile_write_append (hashcat_ctx_t *hashcat_ctx, const char *out_buf, const
   char *tmp_buf = (char *) potfile_ctx->tmp_buf;
 
   int tmp_len = 0;
+
+  if (user_options->multi_hash_modes_chgd == true)
+  {
+    char mode_buf[16];
+
+    const int output_mode = (user_options->multi_hash_mode_output >= 0)
+                          ? user_options->multi_hash_mode_output
+                          : user_options->hash_mode;
+
+    hash_mode_to_string (output_mode, mode_buf, sizeof (mode_buf));
+
+    tmp_len += snprintf ((char *) tmp_buf + tmp_len, HCBUFSIZ_LARGE - tmp_len, "$shooter-mode$%s$", mode_buf);
+  }
 
   tmp_len = hc_append_raw (tmp_buf, tmp_len, HCBUFSIZ_LARGE, (const u8 *) out_buf, out_len);
 
@@ -1248,7 +1380,7 @@ int potfile_remove_parse (hashcat_ctx_t *hashcat_ctx)
 
       if (found_entry == NULL)
       {
-        fprintf (stderr, "Error while allocating memory for the potfile search: %s\n", MSG_ENOMEM);
+        event_log_error (hashcat_ctx, "Error while allocating memory for the potfile search: %s", MSG_ENOMEM);
 
         return -1;
       }
@@ -1320,12 +1452,54 @@ int potfile_remove_parse (hashcat_ctx_t *hashcat_ctx)
 
     if (line_hash_len == 0) continue;
 
-    // One digest buffer serves every line, so a decoder that leaves part of it alone starts from
-    // whatever the line before wrote. Only the four words at dgst_pos0 to dgst_pos3 are ever
-    // compared, and no decoder in the tree writes one of those on one line and skips it on the next,
-    // so today the bytes that survive are zero on both sides. That holds because of what the
-    // decoders happen to do and not because of anything here, which is why the salt is cleared as
-    // well.
+    if (hashcat_ctx->user_options->multi_hash_modes_chgd == true)
+    {
+      const user_options_t *user_options = hashcat_ctx->user_options;
+
+      int mode_prefix_len = 0;
+
+      if (user_options->multi_hash_modes_shared == true)
+      {
+        for (u32 mode_pos = 0; mode_pos < user_options->multi_hash_modes_cnt; mode_pos++)
+        {
+          char mode_buf[16];
+          char mode_prefix[48];
+
+          hash_mode_to_string (user_options->multi_hash_modes_buf[mode_pos], mode_buf, sizeof (mode_buf));
+
+          const int candidate_len = snprintf (mode_prefix, sizeof (mode_prefix), "$shooter-mode$%s$", mode_buf);
+
+          if ((line_hash_len > candidate_len) && (memcmp (line_hash_buf, mode_prefix, candidate_len) == 0))
+          {
+            mode_prefix_len = candidate_len;
+
+            break;
+          }
+        }
+
+        if (mode_prefix_len == 0) continue;
+      }
+      else
+      {
+        char mode_buf[16];
+        char mode_prefix[48];
+
+        hash_mode_to_string (user_options->hash_mode, mode_buf, sizeof (mode_buf));
+
+        mode_prefix_len = snprintf (mode_prefix, sizeof (mode_prefix), "$shooter-mode$%s$", mode_buf);
+
+        if (line_hash_len <= mode_prefix_len) continue;
+        if (memcmp (line_hash_buf, mode_prefix, mode_prefix_len) != 0) continue;
+      }
+
+      line_hash_buf += mode_prefix_len;
+      line_hash_len -= mode_prefix_len;
+    }
+
+    if (hash_buf.salt)
+    {
+      memset (hash_buf.salt, 0, sizeof (salt_t));
+    }
 
     potfile_clear_digest_salt (&hash_buf, hashconfig);
 
@@ -1436,6 +1610,7 @@ int potfile_remove_parse (hashcat_ctx_t *hashcat_ctx)
   }
 
   potfile_read_close (hashcat_ctx);
+
 
   if (hashconfig->potfile_keep_all_hashes == true)
   {

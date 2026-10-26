@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <getopt.h>
 #include <signal.h>
 
@@ -25,6 +26,7 @@
 #include "path.h"
 #include "mpsp.h"
 #include "system.h"
+#include "timer.h"
 #include "dynloader.h"
 #include "event.h"
 #include "hwmon.h"
@@ -38,6 +40,162 @@ int _dowildcard = -1;
 #endif
 
 #if defined (_WIN)
+
+static int    main_argc_utf8 = 0;
+static char **main_argv_utf8 = NULL;
+
+// MinGW presents main() with arguments converted through the active ANSI code
+// page and may also expand wildcards. A command-line mask contains '?' tokens,
+// so a UTF-8 mask can differ from argv even when no filesystem expansion took
+// place. Compare against the expected ANSI conversion to tell those cases
+// apart: equality means only the encoding changed and the UTF-8 argument is the
+// one to keep; inequality means MinGW replaced the wildcard with a path.
+
+static bool main_arg_wildcard_was_expanded (const wchar_t *arg_wide, const char *arg_crt)
+{
+  const int ansi_size = WideCharToMultiByte (CP_ACP, 0, arg_wide, -1, NULL, 0, NULL, NULL);
+
+  if (ansi_size == 0) return true;
+
+  char *arg_ansi = (char *) malloc (ansi_size);
+
+  if (arg_ansi == NULL) return true;
+
+  const int rc = WideCharToMultiByte (CP_ACP, 0, arg_wide, -1, arg_ansi, ansi_size, NULL, NULL);
+
+  const bool expanded = (rc == 0) || (strcmp (arg_ansi, arg_crt) != 0);
+
+  free (arg_ansi);
+
+  return expanded;
+}
+
+static void main_argv_utf8_destroy (void)
+{
+  for (int i = 0; i < main_argc_utf8; i++) free (main_argv_utf8[i]);
+
+  free (main_argv_utf8);
+}
+
+static int main_argv_utf8_init (int *argc, char ***argv)
+{
+  int argc_wide = 0;
+
+  LPWSTR *argv_wide = CommandLineToArgvW (GetCommandLineW (), &argc_wide);
+
+  if (argv_wide == NULL) return -1;
+
+  char **argv_utf8 = (char **) calloc (argc_wide + 1, sizeof (char *));
+
+  if (argv_utf8 == NULL)
+  {
+    LocalFree (argv_wide);
+
+    return -1;
+  }
+
+  for (int i = 0; i < argc_wide; i++)
+  {
+    const int utf8_size = WideCharToMultiByte (CP_UTF8, WC_ERR_INVALID_CHARS, argv_wide[i], -1, NULL, 0, NULL, NULL);
+
+    if (utf8_size == 0)
+    {
+      for (int j = 0; j < i; j++) free (argv_utf8[j]);
+
+      free (argv_utf8);
+
+      LocalFree (argv_wide);
+
+      return -1;
+    }
+
+    argv_utf8[i] = (char *) malloc (utf8_size);
+
+    if (argv_utf8[i] == NULL)
+    {
+      for (int j = 0; j < i; j++) free (argv_utf8[j]);
+
+      free (argv_utf8);
+
+      LocalFree (argv_wide);
+
+      return -1;
+    }
+
+    if (WideCharToMultiByte (CP_UTF8, WC_ERR_INVALID_CHARS, argv_wide[i], -1, argv_utf8[i], utf8_size, NULL, NULL) == 0)
+    {
+      for (int j = 0; j <= i; j++) free (argv_utf8[j]);
+
+      free (argv_utf8);
+
+      LocalFree (argv_wide);
+
+      return -1;
+    }
+  }
+
+  // MinGW expands wildcard arguments before main(). CommandLineToArgvW() does
+  // not, so retain the CRT argv when replacing it would undo that expansion.
+  bool keep_crt_argv = (argc_wide != *argc);
+
+  if (keep_crt_argv == false)
+  {
+    for (int i = 0; i < argc_wide; i++)
+    {
+      bool has_wildcard = false;
+
+      for (const wchar_t *ptr = argv_wide[i]; *ptr != 0; ptr++)
+      {
+        if ((*ptr == L'*') || (*ptr == L'?'))
+        {
+          has_wildcard = true;
+
+          break;
+        }
+      }
+
+      if ((has_wildcard == true)
+       && (strcmp (argv_utf8[i], (*argv)[i]) != 0)
+       && (main_arg_wildcard_was_expanded (argv_wide[i], (*argv)[i]) == true))
+      {
+        keep_crt_argv = true;
+
+        break;
+      }
+    }
+  }
+
+  if (keep_crt_argv == true)
+  {
+    for (int i = 0; i < argc_wide; i++) free (argv_utf8[i]);
+
+    free (argv_utf8);
+
+    LocalFree (argv_wide);
+
+    return 0;
+  }
+
+  LocalFree (argv_wide);
+
+  main_argc_utf8 = argc_wide;
+  main_argv_utf8 = argv_utf8;
+
+  if (atexit (main_argv_utf8_destroy) != 0)
+  {
+    main_argv_utf8_destroy ();
+
+    main_argc_utf8 = 0;
+    main_argv_utf8 = NULL;
+
+    return -1;
+  }
+
+  *argc = argc_wide;
+  *argv = argv_utf8;
+
+  return 0;
+}
 
 // The console handle behind this stream, or INVALID_HANDLE_VALUE when the stream is not a console.
 // GetConsoleMode () is what tells the two apart: _isatty () answers yes for any character device, a
@@ -130,9 +288,86 @@ static bool main_log_console_write (HANDLE h, const char *buf, const int len)
 
 #endif
 
+// Build the argument vector for the one automatic pure-kernel retry. The strings remain owned by
+// the original command line; only the pointer array is new. Forcing the parsed option off as well
+// covers an unusual clustered short option while the ordinary -O and long spelling are omitted
+// from restore metadata and diagnostics.
+
+static char **main_pure_kernel_argv (const int argc, char **argv, int *pure_argc)
+{
+  char **pure_argv = (char **) hccalloc (argc + 1, sizeof (char *));
+
+  int out = 0;
+
+  for (int i = 0; i < argc; i++)
+  {
+    if (strcmp (argv[i], "-O") == 0) continue;
+    if (strcmp (argv[i], "--optimized-kernel-enable") == 0) continue;
+
+    pure_argv[out++] = argv[i];
+  }
+
+  pure_argv[out] = NULL;
+
+  *pure_argc = out;
+
+  return pure_argv;
+}
+
+static int main_user_options_reload (hashcat_ctx_t *hashcat_ctx, const int argc, char **argv, const bool force_pure_kernel)
+{
+  memset (hashcat_ctx->user_options, 0, sizeof (user_options_t));
+
+  if (user_options_init (hashcat_ctx) == -1) return -1;
+
+  if (user_options_getopt (hashcat_ctx, argc, argv) == -1)
+  {
+    user_options_destroy (hashcat_ctx);
+
+    return -1;
+  }
+
+  if (force_pure_kernel == true) hashcat_ctx->user_options->optimized_kernel = false;
+
+  if (user_options_sanity (hashcat_ctx) == -1)
+  {
+    user_options_destroy (hashcat_ctx);
+
+    return -1;
+  }
+
+  return 0;
+}
+
+// Most attacks with an interactive prompt read their base candidates through the mask or generic
+// feed. Host-produced multi-input attacks keep wordlist_mode at NONE even though they need the
+// same keyboard/status handling.
+
+static bool main_has_terminal_prompt (const hashcat_ctx_t *hashcat_ctx)
+{
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
+  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  // --stdout is a candidate stream, not an interactive attack. In particular, mode 13 must not
+  // start the keyboard thread merely because its normal cracking path has a prompt: doing so can
+  // delay process exit while the thread waits for console input and can mix a prompt with scripts'
+  // diagnostic streams.
+
+  if (user_options->stdout_flag == true) return false;
+
+  if (user_options_extra->wordlist_mode == WL_MODE_MASK)    return true;
+  if (user_options_extra->wordlist_mode == WL_MODE_GENERIC) return true;
+  if ((user_options->attack_mode == ATTACK_MODE_COMBI) && (user_options_extra->hc_workc > 2)) return true;
+  if (user_options->attack_mode == ATTACK_MODE_MULTI_HYBRID) return true;
+
+  return false;
+}
+
 static void main_log_clear_line (MAYBE_UNUSED const size_t prev_len, MAYBE_UNUSED FILE *fp)
 {
-  if (!is_stdout_terminal ()) return;
+  const bool is_terminal = (fp == stderr) ? is_stderr_terminal () : is_stdout_terminal ();
+
+  if (is_terminal == false) return;
 
   #if defined (_WIN)
 
@@ -149,6 +384,17 @@ static void main_log_clear_line (MAYBE_UNUSED const size_t prev_len, MAYBE_UNUSE
   #endif
 }
 
+static bool main_log_is_pure_kernel_feature (const char *msg_buf, const size_t msg_len)
+{
+  static const char pure_kernel_prefix[] = "Kernel.Feature...: Pure Kernel ";
+
+  const size_t prefix_len = sizeof (pure_kernel_prefix) - 1;
+
+  if (msg_len < prefix_len) return false;
+
+  return (memcmp (msg_buf, pure_kernel_prefix, prefix_len) == 0);
+}
+
 static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
 {
   event_ctx_t *event_ctx = hashcat_ctx->event_ctx;
@@ -161,7 +407,28 @@ static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
 
   const size_t prev_len = event_ctx->prev_len;
 
-  if (prev_len) main_log_clear_line (prev_len, fp);
+  if (prev_len)
+  {
+    FILE *prev_fp = (event_ctx->prev_on_stderr == true) ? stderr : stdout;
+
+    const bool prev_is_terminal = (prev_fp == stderr) ? is_stderr_terminal () : is_stdout_terminal ();
+
+    if (prev_is_terminal == true)
+    {
+      main_log_clear_line (prev_len, prev_fp);
+    }
+    else
+    {
+      // No-newline events are progress-line replacements on an interactive terminal. Redirected
+      // streams cannot erase that previous text, so terminate the pending record before emitting
+      // the replacement. Without this, worker/transcript output becomes e.g.
+      // "Please be patient...Counted lines" and several parse/sort events run together.
+
+      fwrite (EOL, strlen (EOL), 1, prev_fp);
+
+      fflush (prev_fp);
+    }
+  }
 
   if (msg_newline == true)
   {
@@ -169,7 +436,8 @@ static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
   }
   else
   {
-    event_ctx->prev_len = msg_len;
+    event_ctx->prev_len       = msg_len;
+    event_ctx->prev_on_stderr = (fp == stderr);
   }
 
   #if defined (_WIN)
@@ -191,14 +459,17 @@ static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
   #endif
 
   // color stuff pre
-  #if defined (_WIN)
-  if (is_console == true)
-  #else
-  if (is_stdout_terminal ())
-  #endif
+  const bool is_terminal = (fp == stderr) ? is_stderr_terminal () : is_stdout_terminal ();
+  const bool highlight_pure_kernel = main_log_is_pure_kernel_feature (msg_buf, msg_len);
+
+  if (is_terminal == true)
   {
   #if defined (_WIN)
-    switch (loglevel)
+    if (highlight_pure_kernel == true)
+    {
+      SetConsoleTextAttribute (hConsole, FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
+    }
+    else switch (loglevel)
     {
       case LOGLEVEL_INFO:
         break;
@@ -211,7 +482,11 @@ static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
     }
 
   #else
-    switch (loglevel)
+    if (highlight_pure_kernel == true)
+    {
+      fwrite ("\033[1;33m", 7, 1, fp);
+    }
+    else switch (loglevel)
     {
       case LOGLEVEL_INFO:                                   break;
       case LOGLEVEL_WARNING: fwrite ("\033[33m", 5, 1, fp); break;
@@ -242,18 +517,17 @@ static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
   #else
 
   fwrite (msg_buf, msg_len, 1, fp);
-
   #endif
 
   // color stuff post
-  #if defined (_WIN)
-  if (is_console == true)
-  #else
-  if (is_stdout_terminal ())
-  #endif
+  if (is_terminal == true)
   {
   #if defined (_WIN)
-    switch (loglevel)
+    if (highlight_pure_kernel == true)
+    {
+      SetConsoleTextAttribute (hConsole, orig);
+    }
+    else switch (loglevel)
     {
       case LOGLEVEL_INFO:                                              break;
       case LOGLEVEL_WARNING: SetConsoleTextAttribute (hConsole, orig); break;
@@ -261,7 +535,11 @@ static void main_log (hashcat_ctx_t *hashcat_ctx, FILE *fp, const int loglevel)
       case LOGLEVEL_ADVICE:  SetConsoleTextAttribute (hConsole, orig); break;
     }
   #else
-    switch (loglevel)
+    if (highlight_pure_kernel == true)
+    {
+      fwrite ("\033[0m", 4, 1, fp);
+    }
+    else switch (loglevel)
     {
       case LOGLEVEL_INFO:                                  break;
       case LOGLEVEL_WARNING: fwrite ("\033[0m", 4, 1, fp); break;
@@ -294,7 +572,9 @@ static void main_log_advice (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUS
 
   if (user_options->advice == false) return;
 
-  main_log (hashcat_ctx, stdout, LOGLEVEL_ADVICE);
+  FILE *fp = ((user_options->stdout_flag == true) || (user_options->restore == true)) ? stderr : stdout;
+
+  main_log (hashcat_ctx, fp, LOGLEVEL_ADVICE);
 }
 
 // under --stdout the candidate stream owns stdout, so a diagnostic written there would land in
@@ -304,14 +584,18 @@ static void main_log_info (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  main_log (hashcat_ctx, (user_options->stdout_flag == true) ? stderr : stdout, LOGLEVEL_INFO);
+  FILE *fp = ((user_options->stdout_flag == true) || (user_options->restore == true)) ? stderr : stdout;
+
+  main_log (hashcat_ctx, fp, LOGLEVEL_INFO);
 }
 
 static void main_log_warning (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  main_log (hashcat_ctx, (user_options->stdout_flag == true) ? stderr : stdout, LOGLEVEL_WARNING);
+  FILE *fp = ((user_options->stdout_flag == true) || (user_options->restore == true)) ? stderr : stdout;
+
+  main_log (hashcat_ctx, fp, LOGLEVEL_WARNING);
 }
 
 static void main_log_error (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
@@ -356,8 +640,7 @@ static void main_error_banner (hashcat_ctx_t *hashcat_ctx, const int rc_final, c
 
 static void main_outerloop_starting (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   hashcat_user_t *hashcat_user = hashcat_ctx->hashcat_user;
   status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
@@ -376,16 +659,10 @@ static void main_outerloop_starting (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MA
   if (user_options->hash_info     > 0)    return;
 
   if (user_options->keyspace     == true) return;
-  if (user_options->stdout_flag  == true) return;
   if (user_options->speed_only   == true) return;
   if (user_options->identify     == true) return;
 
-  // Key presses come from a terminal. Anything else on stdin is data the attack does not read, and a
-  // 'c' or a 'q' in a redirected wordlist would stop the run.
-
-  if (is_stdin_terminal () == false) return;
-
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     // see thread_keypress() how to access status information
 
@@ -434,7 +711,7 @@ static void main_clear_event_line (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYB
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
 
-  if (user_options->quiet == true) return;
+  if ((user_options->quiet == true) && (user_options->stdout_flag == false)) return;
 
   event_log_info_nn (hashcat_ctx, NULL);
 }
@@ -452,39 +729,63 @@ static void main_cracker_starting (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYB
 
   // Tell the user we're about to start
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
-    if ((user_options->quiet == false) && (user_options->speed_only == false))
+    if ((show_prompt == true) && (user_options->speed_only == false))
     {
       event_log_info_nn (hashcat_ctx, NULL);
 
       clear_prompt (hashcat_ctx);
 
+      if (show_initial_status == true)
+      {
+        status_display (hashcat_ctx);
+
+        event_log_info (hashcat_ctx, NULL);
+      }
+
       send_prompt (hashcat_ctx);
     }
   }
-  else if (user_options_extra->wordlist_mode == WL_MODE_STDIN)
+  else
   {
-    event_log_info (hashcat_ctx, "Starting attack in stdin mode");
-    event_log_info (hashcat_ctx, NULL);
+    if (user_options_extra->wordlist_mode == WL_MODE_STDIN)
+    {
+      event_log_info (hashcat_ctx, "Starting attack in stdin mode");
+      event_log_info (hashcat_ctx, NULL);
+    }
+
+    if (show_initial_status == true)
+    {
+      status_display (hashcat_ctx);
+
+      event_log_info (hashcat_ctx, NULL);
+    }
   }
 }
 
 static void main_cracker_finished (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const hashes_t             *hashes             = hashcat_ctx->hashes;
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const hashes_t       *hashes       = hashcat_ctx->hashes;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   if (user_options->backend_info  > 0)    return;
   if (user_options->hash_info     > 0)    return;
 
   if (user_options->keyspace     == true) return;
-  if (user_options->stdout_flag  == true) return;
+  if (user_options->stdout_flag == true)
+  {
+    if (main_has_terminal_prompt (hashcat_ctx) == true)
+    {
+      if (user_options->speed_only == false) clear_prompt (hashcat_ctx);
+    }
+
+    return;
+  }
 
   // if we had a prompt, clear it
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     if ((user_options->speed_only == false) && (user_options->quiet == false))
     {
@@ -548,14 +849,13 @@ static void main_cracker_finished (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYB
 
 static void main_cracker_hash_cracked (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  outfile_ctx_t         *outfile_ctx        = hashcat_ctx->outfile_ctx;
-  status_ctx_t          *status_ctx         = hashcat_ctx->status_ctx;
-  user_options_t        *user_options       = hashcat_ctx->user_options;
-  user_options_extra_t  *user_options_extra = hashcat_ctx->user_options_extra;
+  outfile_ctx_t  *outfile_ctx  = hashcat_ctx->outfile_ctx;
+  status_ctx_t   *status_ctx   = hashcat_ctx->status_ctx;
+  user_options_t *user_options = hashcat_ctx->user_options;
 
   if (outfile_ctx->fp.pfp != NULL) return; // cracked hash was not written to an outfile
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     if (outfile_ctx->filename == NULL) if (user_options->quiet == false) clear_prompt (hashcat_ctx);
   }
@@ -566,7 +866,7 @@ static void main_cracker_hash_cracked (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
   if (user_options->color_cracked == true && is_stdout_terminal()) fwrite("\033[0m", 4, 1, stdout);
   fwrite (EOL, strlen (EOL), 1, stdout);
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     if (status_ctx->devices_status != STATUS_CRACKED)
     {
@@ -790,25 +1090,34 @@ static void main_potfile_num_cracked (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, M
 static void main_potfile_all_cracked (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
   const user_options_t *user_options = hashcat_ctx->user_options;
+  const outcheck_ctx_t *outcheck_ctx = hashcat_ctx->outcheck_ctx;
 
   if (user_options->quiet == true) return;
 
-  event_log_info (hashcat_ctx, "INFO: All hashes found as potfile and/or empty entries! Use --show to display them.");
-  event_log_info (hashcat_ctx, "      For more information, see https://hashcat.net/faq/potfile");
+  if (outcheck_ctx->digests_done > 0)
+  {
+    event_log_info (hashcat_ctx, "INFO: All hashes already found in potfile, outfile-check, and/or empty entries.");
+    event_log_info (hashcat_ctx, "      No cracking backend allocation is needed.");
+  }
+  else
+  {
+    event_log_info (hashcat_ctx, "INFO: All hashes found as potfile and/or empty entries! Use --show to display them.");
+    event_log_info (hashcat_ctx, "      For more information, see https://hashcat.net/faq/potfile");
+  }
   event_log_info (hashcat_ctx, NULL);
 }
 
 static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const bitmap_ctx_t   *bitmap_ctx   = hashcat_ctx->bitmap_ctx;
-  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
-  const hashes_t       *hashes       = hashcat_ctx->hashes;
-  const hwmon_ctx_t    *hwmon_ctx    = hashcat_ctx->hwmon_ctx;
-  const module_ctx_t   *module_ctx   = hashcat_ctx->module_ctx;
-  const straight_ctx_t *straight_ctx = hashcat_ctx->straight_ctx;
-  const user_options_t *user_options = hashcat_ctx->user_options;
-
+  const bitmap_ctx_t         *bitmap_ctx         = hashcat_ctx->bitmap_ctx;
+  const hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  const hashes_t             *hashes             = hashcat_ctx->hashes;
+  const hwmon_ctx_t          *hwmon_ctx          = hashcat_ctx->hwmon_ctx;
+  const straight_ctx_t       *straight_ctx       = hashcat_ctx->straight_ctx;
+  const user_options_t       *user_options       = hashcat_ctx->user_options;
   const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+
+  const module_ctx_t *module_ctx = hashcat_ctx->module_ctx;
 
   /**
    * In benchmark-mode, inform user which algorithm is checked
@@ -819,6 +1128,7 @@ static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
     if ((user_options->machine_readable == false) && (user_options->benchmark_json == false))
     {
       char buf[HCBUFSIZ_TINY] = { 0 };
+      char hash_mode_buf[16] = { 0 };
 
       // a mode with both kernels gives two different numbers, so the row has to say which kernel
       // produced the one below it
@@ -829,6 +1139,8 @@ static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
 
       size_t len = 0;
 
+      hash_mode_to_string (hashconfig->hash_mode, hash_mode_buf, sizeof (hash_mode_buf));
+
       if (module_ctx->module_benchmark_cost != MODULE_DEFAULT)
       {
         // A mode whose cost is not one iteration count, such as argon2 with its m, t and p, spells
@@ -838,15 +1150,15 @@ static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
 
         module_ctx->module_benchmark_cost (hashconfig, &hashes[0].salts_buf[0], hashes[0].esalts_buf, cost, sizeof (cost));
 
-        len = snprintf (buf, sizeof (buf), "* Hash-Mode %d (%s) [%s] [Kernel: %s]", hashconfig->hash_mode, hashconfig->hash_name, cost, kernel_name);
+        len = snprintf (buf, sizeof (buf), "* Hash-Mode %s (%s) [%s] [Kernel: %s]", hash_mode_buf, hashconfig->hash_name, cost, kernel_name);
       }
       else if ((hashconfig->attack_exec == ATTACK_EXEC_OUTSIDE_KERNEL) && (hashconfig->is_salted == true))
       {
-        len = snprintf (buf, sizeof (buf), "* Hash-Mode %d (%s) [Iterations: %d] [Kernel: %s]", hashconfig->hash_mode, hashconfig->hash_name, hashes[0].salts_buf[0].salt_iter, kernel_name);
+        len = snprintf (buf, sizeof (buf), "* Hash-Mode %s (%s) [Iterations: %d] [Kernel: %s]", hash_mode_buf, hashconfig->hash_name, hashes[0].salts_buf[0].salt_iter, kernel_name);
       }
       else
       {
-        len = snprintf (buf, sizeof (buf), "* Hash-Mode %d (%s) [Kernel: %s]", hashconfig->hash_mode, hashconfig->hash_name, kernel_name);
+        len = snprintf (buf, sizeof (buf), "* Hash-Mode %s (%s) [Kernel: %s]", hash_mode_buf, hashconfig->hash_name, kernel_name);
       }
 
       char line[HCBUFSIZ_TINY] = { 0 };
@@ -884,7 +1196,7 @@ static void main_outerloop_mainscreen (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, 
 
   event_log_info (hashcat_ctx, "Bitmaps: %u bits, %u entries, 0x%08x mask, %u bytes", bitmap_ctx->bitmap_bits, bitmap_ctx->bitmap_nums, bitmap_ctx->bitmap_mask, bitmap_ctx->bitmap_size);
 
-  if ((user_options->attack_mode == ATTACK_MODE_STRAIGHT) || (user_options->attack_mode == ATTACK_MODE_GENERIC) || (user_options->attack_mode == ATTACK_MODE_ASSOCIATION))
+  if (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)
   {
     event_log_info (hashcat_ctx, "Rules: %u", straight_ctx->kernel_rules_cnt);
   }
@@ -1124,12 +1436,11 @@ static void main_set_kernel_power_final (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx
 
 static void main_monitor_throttle1 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   if (user_options->quiet == true) return;
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1138,7 +1449,7 @@ static void main_monitor_throttle1 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAY
 
   event_log_warning (hashcat_ctx, "Driver temperature threshold met on GPU #%u. Expect reduced performance.", *device_id + 1);
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     send_prompt (hashcat_ctx);
   }
@@ -1146,12 +1457,11 @@ static void main_monitor_throttle1 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAY
 
 static void main_monitor_throttle2 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   if (user_options->quiet == true) return;
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1160,7 +1470,7 @@ static void main_monitor_throttle2 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAY
 
   event_log_warning (hashcat_ctx, "Driver temperature threshold met on GPU #%u. Expect reduced performance.", *device_id + 1);
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     send_prompt (hashcat_ctx);
   }
@@ -1168,12 +1478,11 @@ static void main_monitor_throttle2 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAY
 
 static void main_monitor_throttle3 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   if (user_options->quiet == true) return;
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1183,7 +1492,7 @@ static void main_monitor_throttle3 (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAY
   event_log_warning (hashcat_ctx, "Driver temperature threshold met on GPU #%u. Expect reduced performance.", *device_id + 1);
   event_log_warning (hashcat_ctx, NULL);
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     send_prompt (hashcat_ctx);
   }
@@ -1200,7 +1509,7 @@ static void main_monitor_performance_hint (MAYBE_UNUSED hashcat_ctx_t *hashcat_c
 
   if (backend_ctx->kernel_power_final > 0) return;
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1225,7 +1534,10 @@ static void main_monitor_performance_hint (MAYBE_UNUSED hashcat_ctx_t *hashcat_c
   {
     if ((user_options_extra->wordlist_mode == WL_MODE_MASK))
     {
-      if ((user_options->attack_mode != ATTACK_MODE_HYBRID) && (user_options->attack_mode != ATTACK_MODE_ASSOCIATION))
+      if ((user_options->attack_mode != ATTACK_MODE_HYBRID)
+       && (user_options->attack_mode != ATTACK_MODE_HYBRID1)
+       && (user_options->attack_mode != ATTACK_MODE_HYBRID2)
+       && (user_options->attack_mode != ATTACK_MODE_ASSOCIATION))
       {
         event_log_advice (hashcat_ctx, "* Append -S to the commandline.");
         event_log_advice (hashcat_ctx, "  This has a drastic speed impact but can be better for specific attacks.");
@@ -1242,7 +1554,7 @@ static void main_monitor_performance_hint (MAYBE_UNUSED hashcat_ctx_t *hashcat_c
   event_log_advice (hashcat_ctx, "  https://hashcat.net/faq/morework");
   event_log_advice (hashcat_ctx, NULL);
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     send_prompt (hashcat_ctx);
   }
@@ -1281,10 +1593,9 @@ static void main_monitor_stdin_overrun (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx,
 
 static void main_monitor_temp_abort_feeder (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
-  if (((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC)) && user_options->quiet == false)
+  if ((main_has_terminal_prompt (hashcat_ctx) == true) && (user_options->quiet == false))
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1312,11 +1623,10 @@ static void main_monitor_temp_abort_bridge (MAYBE_UNUSED hashcat_ctx_t *hashcat_
 
 static void main_monitor_temp_abort (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
 
-  if (((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC)) && user_options->quiet == false)
+  if ((main_has_terminal_prompt (hashcat_ctx) == true) && (user_options->quiet == false))
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1328,12 +1638,11 @@ static void main_monitor_temp_abort (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MA
 
 static void main_monitor_runtime_limit (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAYBE_UNUSED const void *buf, MAYBE_UNUSED const size_t len)
 {
-  const user_options_t       *user_options       = hashcat_ctx->user_options;
-  const user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  const user_options_t *user_options = hashcat_ctx->user_options;
 
   if (user_options->quiet == true) return;
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     clear_prompt (hashcat_ctx);
   }
@@ -1349,7 +1658,7 @@ static void main_monitor_status_refresh (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx
 
   if (status_ctx->accessible == false) return;
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     if (user_options->quiet == false)
     {
@@ -1362,7 +1671,7 @@ static void main_monitor_status_refresh (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx
 
   status_display (hashcat_ctx);
 
-  if ((user_options_extra->wordlist_mode == WL_MODE_MASK) || (user_options_extra->wordlist_mode == WL_MODE_GENERIC))
+  if (main_has_terminal_prompt (hashcat_ctx) == true)
   {
     if (user_options->quiet == false)
     {
@@ -1752,31 +2061,20 @@ static void main_bridges_salt_post (MAYBE_UNUSED hashcat_ctx_t *hashcat_ctx, MAY
   event_log_info_nn (hashcat_ctx, "Initialized bridge salts");
 }
 
-// Where a run's wall clock went, opt in with --task-time-breakdown.
-//
-// Every stage below is bracketed by an event pair the tree already fires, except the four that have
-// no event and are started and stopped in main () directly. A stage can be entered more than once,
-// a rule file per -r for instance, so the entries accumulate rather than overwrite.
-//
-// Unclassified time stays visible. Each section prints an "Other" line holding whatever its total
-// does not account for, which is what makes the report honest when a stage is missing: the time does
-// not disappear, it lands in the bucket above it. The outfile check is one such gap today, because
-// ours runs in its own thread with no parse phase to bracket.
-
 typedef enum main_timing_stage
 {
   MAIN_TIMING_TOTAL = 0,
-  MAIN_TIMING_COMMAND_SETUP,
-  MAIN_TIMING_SESSION_INIT,
   MAIN_TIMING_BEFORE_ATTACK,
   MAIN_TIMING_ATTACK,
   MAIN_TIMING_AFTER_ATTACK,
+  MAIN_TIMING_COMMAND_SETUP,
+  MAIN_TIMING_SESSION_INIT,
+  MAIN_TIMING_RETRY_WAIT,
+  MAIN_TIMING_EXECUTE,
   MAIN_TIMING_SESSION_DESTROY,
-
   MAIN_TIMING_BRIDGES_INIT,
   MAIN_TIMING_BACKEND_RUNTIMES,
   MAIN_TIMING_BACKEND_DEVICES,
-
   MAIN_TIMING_AUTODETECT,
   MAIN_TIMING_HASHCONFIG,
   MAIN_TIMING_HASH_PARSE,
@@ -1785,38 +2083,32 @@ typedef enum main_timing_stage
   MAIN_TIMING_SALT_SORT,
   MAIN_TIMING_HASH_UNIQUE,
   MAIN_TIMING_POTFILE,
-  MAIN_TIMING_OUTCHECK,
-  MAIN_TIMING_CANDIDATE_SOURCE,
+  MAIN_TIMING_OUTFILE_CHECK,
+  MAIN_TIMING_KERNEL_BUILD,
   MAIN_TIMING_RULES,
+  MAIN_TIMING_CANDIDATE_SOURCE,
   MAIN_TIMING_BITMAP,
   MAIN_TIMING_BRIDGE_SALTS,
   MAIN_TIMING_BACKEND_SESSION,
-  MAIN_TIMING_KERNEL_BUILD,
   MAIN_TIMING_SELFTEST,
   MAIN_TIMING_AUTOTUNE,
-
-  MAIN_TIMING_STAGE_MAX,
-
+  MAIN_TIMING_STAGE_MAX
 } main_timing_stage_t;
 
 typedef struct main_timing_entry
 {
   hc_timer_t timer;
-
   double msec;
-  u32    calls;
-  bool   running;
-
+  u64 calls;
+  bool running;
 } main_timing_entry_t;
 
 typedef struct main_timing_profile
 {
   main_timing_entry_t entries[MAIN_TIMING_STAGE_MAX];
-
+  bool attack_seen;
   bool initialized;
   bool finalized;
-  bool attack_seen;
-
 } main_timing_profile_t;
 
 static main_timing_profile_t main_timing_profile;
@@ -1860,73 +2152,68 @@ static void main_timing_event (const u32 id)
 
   switch (id)
   {
-    case EVENT_BRIDGES_INIT_PRE:           main_timing_start (MAIN_TIMING_BRIDGES_INIT);     break;
-    case EVENT_BRIDGES_INIT_POST:          main_timing_stop  (MAIN_TIMING_BRIDGES_INIT);     break;
-    case EVENT_BACKEND_RUNTIMES_INIT_PRE:  main_timing_start (MAIN_TIMING_BACKEND_RUNTIMES); break;
-    case EVENT_BACKEND_RUNTIMES_INIT_POST: main_timing_stop  (MAIN_TIMING_BACKEND_RUNTIMES); break;
-    case EVENT_BACKEND_DEVICES_INIT_PRE:   main_timing_start (MAIN_TIMING_BACKEND_DEVICES);  break;
-    case EVENT_BACKEND_DEVICES_INIT_POST:  main_timing_stop  (MAIN_TIMING_BACKEND_DEVICES);  break;
-    case EVENT_AUTODETECT_STARTING:        main_timing_start (MAIN_TIMING_AUTODETECT);       break;
-    case EVENT_AUTODETECT_FINISHED:        main_timing_stop  (MAIN_TIMING_AUTODETECT);       break;
-    case EVENT_HASHCONFIG_PRE:             main_timing_start (MAIN_TIMING_HASHCONFIG);       break;
-    case EVENT_HASHCONFIG_POST:            main_timing_stop  (MAIN_TIMING_HASHCONFIG);       break;
-    case EVENT_HASHLIST_PARSE_INPUT_PRE:   main_timing_start (MAIN_TIMING_HASH_PARSE);       break;
-    case EVENT_HASHLIST_PARSE_INPUT_POST:  main_timing_stop  (MAIN_TIMING_HASH_PARSE);       break;
-    case EVENT_HASHLIST_COUNT_LINES_PRE:   main_timing_start (MAIN_TIMING_HASH_COUNT);       break;
-    case EVENT_HASHLIST_COUNT_LINES_POST:  main_timing_stop  (MAIN_TIMING_HASH_COUNT);       break;
-    case EVENT_HASHLIST_SORT_HASH_PRE:     main_timing_start (MAIN_TIMING_HASH_SORT);        break;
-    case EVENT_HASHLIST_SORT_HASH_POST:    main_timing_stop  (MAIN_TIMING_HASH_SORT);        break;
-    case EVENT_HASHLIST_SORT_SALT_PRE:     main_timing_start (MAIN_TIMING_SALT_SORT);        break;
-    case EVENT_HASHLIST_SORT_SALT_POST:    main_timing_stop  (MAIN_TIMING_SALT_SORT);        break;
-    case EVENT_HASHLIST_UNIQUE_HASH_PRE:   main_timing_start (MAIN_TIMING_HASH_UNIQUE);      break;
-    case EVENT_HASHLIST_UNIQUE_HASH_POST:  main_timing_stop  (MAIN_TIMING_HASH_UNIQUE);      break;
-    case EVENT_POTFILE_REMOVE_PARSE_PRE:   main_timing_start (MAIN_TIMING_POTFILE);          break;
-    case EVENT_POTFILE_REMOVE_PARSE_POST:  main_timing_stop  (MAIN_TIMING_POTFILE);          break;
-    case EVENT_OUTCHECK_PREFLIGHT_PRE:     main_timing_start (MAIN_TIMING_OUTCHECK);         break;
-    case EVENT_OUTCHECK_PREFLIGHT_POST:    main_timing_stop  (MAIN_TIMING_OUTCHECK);         break;
-    case EVENT_CANDIDATE_SOURCE_PRE:       main_timing_start (MAIN_TIMING_CANDIDATE_SOURCE); break;
-    case EVENT_CANDIDATE_SOURCE_POST:      main_timing_stop  (MAIN_TIMING_CANDIDATE_SOURCE); break;
-    case EVENT_RULESFILES_PARSE_PRE:       main_timing_start (MAIN_TIMING_RULES);            break;
-    case EVENT_RULESFILES_PARSE_POST:      main_timing_stop  (MAIN_TIMING_RULES);            break;
-    case EVENT_BITMAP_INIT_PRE:            main_timing_start (MAIN_TIMING_BITMAP);           break;
-    case EVENT_BITMAP_INIT_POST:           main_timing_stop  (MAIN_TIMING_BITMAP);           break;
-    case EVENT_BRIDGES_SALT_PRE:           main_timing_start (MAIN_TIMING_BRIDGE_SALTS);     break;
-    case EVENT_BRIDGES_SALT_POST:          main_timing_stop  (MAIN_TIMING_BRIDGE_SALTS);     break;
-    case EVENT_BACKEND_SESSION_PRE:        main_timing_start (MAIN_TIMING_BACKEND_SESSION);  break;
-    case EVENT_BACKEND_SESSION_POST:       main_timing_stop  (MAIN_TIMING_BACKEND_SESSION);  break;
-    case EVENT_KERNEL_BUILD_PRE:           main_timing_start (MAIN_TIMING_KERNEL_BUILD);     break;
-    case EVENT_KERNEL_BUILD_POST:          main_timing_stop  (MAIN_TIMING_KERNEL_BUILD);     break;
-    case EVENT_SELFTEST_STARTING:          main_timing_start (MAIN_TIMING_SELFTEST);         break;
-    case EVENT_SELFTEST_FINISHED:          main_timing_stop  (MAIN_TIMING_SELFTEST);         break;
-    case EVENT_AUTOTUNE_STARTING:          main_timing_start (MAIN_TIMING_AUTOTUNE);         break;
-    case EVENT_AUTOTUNE_FINISHED:          main_timing_stop  (MAIN_TIMING_AUTOTUNE);         break;
-
-    // the attack begins, so whatever preparation was still open closes here. A restored session
-    // reaches this more than once, which is why AFTER_ATTACK is stopped as well as ATTACK started.
+    case EVENT_BRIDGES_INIT_PRE:          main_timing_start (MAIN_TIMING_BRIDGES_INIT);     break;
+    case EVENT_BRIDGES_INIT_POST:         main_timing_stop  (MAIN_TIMING_BRIDGES_INIT);     break;
+    case EVENT_BACKEND_RUNTIMES_INIT_PRE: main_timing_start (MAIN_TIMING_BACKEND_RUNTIMES); break;
+    case EVENT_BACKEND_RUNTIMES_INIT_POST:main_timing_stop  (MAIN_TIMING_BACKEND_RUNTIMES); break;
+    case EVENT_BACKEND_DEVICES_INIT_PRE:  main_timing_start (MAIN_TIMING_BACKEND_DEVICES);  break;
+    case EVENT_BACKEND_DEVICES_INIT_POST: main_timing_stop  (MAIN_TIMING_BACKEND_DEVICES);  break;
+    case EVENT_AUTODETECT_STARTING:       main_timing_start (MAIN_TIMING_AUTODETECT);       break;
+    case EVENT_AUTODETECT_FINISHED:       main_timing_stop  (MAIN_TIMING_AUTODETECT);       break;
+    case EVENT_HASHCONFIG_PRE:            main_timing_start (MAIN_TIMING_HASHCONFIG);       break;
+    case EVENT_HASHCONFIG_POST:           main_timing_stop  (MAIN_TIMING_HASHCONFIG);       break;
+    case EVENT_HASHLIST_PARSE_INPUT_PRE:  main_timing_start (MAIN_TIMING_HASH_PARSE);       break;
+    case EVENT_HASHLIST_PARSE_INPUT_POST: main_timing_stop  (MAIN_TIMING_HASH_PARSE);       break;
+    case EVENT_HASHLIST_COUNT_LINES_PRE:  main_timing_start (MAIN_TIMING_HASH_COUNT);       break;
+    case EVENT_HASHLIST_COUNT_LINES_POST: main_timing_stop  (MAIN_TIMING_HASH_COUNT);       break;
+    case EVENT_HASHLIST_SORT_HASH_PRE:    main_timing_start (MAIN_TIMING_HASH_SORT);        break;
+    case EVENT_HASHLIST_SORT_HASH_POST:   main_timing_stop  (MAIN_TIMING_HASH_SORT);        break;
+    case EVENT_HASHLIST_SORT_SALT_PRE:    main_timing_start (MAIN_TIMING_SALT_SORT);        break;
+    case EVENT_HASHLIST_SORT_SALT_POST:   main_timing_stop  (MAIN_TIMING_SALT_SORT);        break;
+    case EVENT_HASHLIST_UNIQUE_HASH_PRE:  main_timing_start (MAIN_TIMING_HASH_UNIQUE);      break;
+    case EVENT_HASHLIST_UNIQUE_HASH_POST: main_timing_stop  (MAIN_TIMING_HASH_UNIQUE);      break;
+    case EVENT_POTFILE_REMOVE_PARSE_PRE:  main_timing_start (MAIN_TIMING_POTFILE);          break;
+    case EVENT_POTFILE_REMOVE_PARSE_POST: main_timing_stop  (MAIN_TIMING_POTFILE);          break;
+    case EVENT_OUTFILE_CHECK_PARSE_PRE:   main_timing_start (MAIN_TIMING_OUTFILE_CHECK);    break;
+    case EVENT_OUTFILE_CHECK_PARSE_POST:  main_timing_stop  (MAIN_TIMING_OUTFILE_CHECK);    break;
+    case EVENT_OUTCHECK_PREFLIGHT_PRE:    main_timing_start (MAIN_TIMING_OUTFILE_CHECK);    break;
+    case EVENT_OUTCHECK_PREFLIGHT_POST:   main_timing_stop  (MAIN_TIMING_OUTFILE_CHECK);    break;
+    case EVENT_KERNEL_BUILD_PRE:          main_timing_start (MAIN_TIMING_KERNEL_BUILD);     break;
+    case EVENT_KERNEL_BUILD_POST:         main_timing_stop  (MAIN_TIMING_KERNEL_BUILD);     break;
+    case EVENT_RULESFILES_PARSE_PRE:      main_timing_start (MAIN_TIMING_RULES);            break;
+    case EVENT_RULESFILES_PARSE_POST:     main_timing_stop  (MAIN_TIMING_RULES);            break;
+    case EVENT_CANDIDATE_SOURCE_PRE:      main_timing_start (MAIN_TIMING_CANDIDATE_SOURCE); break;
+    case EVENT_CANDIDATE_SOURCE_POST:     main_timing_stop  (MAIN_TIMING_CANDIDATE_SOURCE); break;
+    case EVENT_BITMAP_INIT_PRE:           main_timing_start (MAIN_TIMING_BITMAP);           break;
+    case EVENT_BITMAP_INIT_POST:          main_timing_stop  (MAIN_TIMING_BITMAP);           break;
+    case EVENT_BRIDGES_SALT_PRE:          main_timing_start (MAIN_TIMING_BRIDGE_SALTS);     break;
+    case EVENT_BRIDGES_SALT_POST:         main_timing_stop  (MAIN_TIMING_BRIDGE_SALTS);     break;
+    case EVENT_BACKEND_SESSION_PRE:       main_timing_start (MAIN_TIMING_BACKEND_SESSION);  break;
+    case EVENT_BACKEND_SESSION_POST:      main_timing_stop  (MAIN_TIMING_BACKEND_SESSION);  break;
+    case EVENT_SELFTEST_STARTING:         main_timing_start (MAIN_TIMING_SELFTEST);         break;
+    case EVENT_SELFTEST_FINISHED:         main_timing_stop  (MAIN_TIMING_SELFTEST);         break;
+    case EVENT_AUTOTUNE_STARTING:         main_timing_start (MAIN_TIMING_AUTOTUNE);         break;
+    case EVENT_AUTOTUNE_FINISHED:         main_timing_stop  (MAIN_TIMING_AUTOTUNE);         break;
 
     case EVENT_CRACKER_STARTING:
-      main_timing_stop  (MAIN_TIMING_BEFORE_ATTACK);
-      main_timing_stop  (MAIN_TIMING_AFTER_ATTACK);
+      main_timing_stop (MAIN_TIMING_BEFORE_ATTACK);
+      main_timing_stop (MAIN_TIMING_AFTER_ATTACK);
       main_timing_start (MAIN_TIMING_ATTACK);
-
       main_timing_profile.attack_seen = true;
-
       break;
 
     case EVENT_CRACKER_FINISHED:
-      main_timing_stop  (MAIN_TIMING_ATTACK);
+      main_timing_stop (MAIN_TIMING_ATTACK);
       main_timing_start (MAIN_TIMING_AFTER_ATTACK);
-
       break;
   }
 }
 
 static void main_timing_finalize (void)
 {
-  if (main_timing_profile.initialized == false) return;
-  if (main_timing_profile.finalized   == true)  return;
+  if ((main_timing_profile.initialized == false) || (main_timing_profile.finalized == true)) return;
 
-  for (u32 stage = 0; stage < MAIN_TIMING_STAGE_MAX; stage++)
+  for (int stage = 0; stage < MAIN_TIMING_STAGE_MAX; stage++)
   {
     main_timing_stop ((main_timing_stage_t) stage);
   }
@@ -1936,28 +2223,22 @@ static void main_timing_finalize (void)
 
 static double main_timing_msec (const main_timing_stage_t stage)
 {
-  const double msec = main_timing_profile.entries[stage].msec;
-
-  return msec;
+  return main_timing_profile.entries[stage].msec;
 }
 
 static double main_timing_other (const double total, const double known)
 {
-  const double other = (total > known) ? (total - known) : 0;
-
-  return other;
+  return (total > known) ? total - known : 0;
 }
 
 static double main_timing_percent (const double part, const double total)
 {
-  const double percent = (total > 0) ? ((part * 100) / total) : 0;
-
-  return percent;
+  return (total > 0) ? (part * 100.0) / total : 0;
 }
 
 static void main_timing_line (hashcat_ctx_t *hashcat_ctx, const char *label, const double msec, const double total_msec, const int indent)
 {
-  event_log_info (hashcat_ctx, "%*s%-38s %10.3f s  %6.2f%%", indent, "", label, msec / 1000, main_timing_percent (msec, total_msec));
+  event_log_info (hashcat_ctx, "%*s%-35s %12.3f s  %6.2f%%", indent, "", label, msec / 1000.0, main_timing_percent (msec, total_msec));
 }
 
 static void main_timing_detail_line (hashcat_ctx_t *hashcat_ctx, const char *label, const main_timing_stage_t stage, const double total_msec, const int indent)
@@ -1966,40 +2247,25 @@ static void main_timing_detail_line (hashcat_ctx_t *hashcat_ctx, const char *lab
 
   if (entry->calls == 0) return;
 
-  main_timing_line (hashcat_ctx, label, entry->msec, total_msec, indent);
+  char display_label[80];
+
+  if (entry->calls > 1)
+  {
+    snprintf (display_label, sizeof (display_label), "%s (%" PRIu64 " runs)", label, entry->calls);
+  }
+  else
+  {
+    snprintf (display_label, sizeof (display_label), "%s", label);
+  }
+
+  main_timing_line (hashcat_ctx, display_label, entry->msec, total_msec, indent);
 }
 
-static bool main_timing_report_enabled (const user_options_t *user_options)
-{
-  if (user_options->task_time_breakdown == false) return false;
-
-  // anything that produces machine readable output, or that is not a run at all, keeps the output it
-  // has today. --quiet silences the human text, and the breakdown is what was asked for.
-
-  if (user_options->machine_readable == true) return false;
-  if (user_options->keyspace         == true) return false;
-  if (user_options->stdout_flag      == true) return false;
-  if (user_options->show             == true) return false;
-  if (user_options->left             == true) return false;
-  if (user_options->identify         == true) return false;
-  if (user_options->usage             > 0)    return false;
-  if (user_options->hash_info         > 0)    return false;
-  if (user_options->backend_info      > 0)    return false;
-
-  return true;
-}
-
-static void main_timing_report (hashcat_ctx_t *hashcat_ctx, const bool enabled, const int rc_final)
+static void main_timing_report (hashcat_ctx_t *hashcat_ctx, const bool enabled)
 {
   main_timing_finalize ();
 
   if (enabled == false) return;
-
-  // A session that never ran still reaches here, so the times below can describe a run that gave up
-  // in its first few milliseconds. Every value RC_FINAL names for a session that reached a
-  // conclusion is zero or above, so a negative one is the signal, whichever way it failed.
-
-  const bool failed = (rc_final < 0);
 
   const double total          = main_timing_msec (MAIN_TIMING_TOTAL);
   const double before         = main_timing_msec (MAIN_TIMING_BEFORE_ATTACK);
@@ -2007,6 +2273,7 @@ static void main_timing_report (hashcat_ctx_t *hashcat_ctx, const bool enabled, 
   const double after          = main_timing_msec (MAIN_TIMING_AFTER_ATTACK);
   const double command_setup  = main_timing_msec (MAIN_TIMING_COMMAND_SETUP);
   const double session_init   = main_timing_msec (MAIN_TIMING_SESSION_INIT);
+  const double retry_wait     = main_timing_msec (MAIN_TIMING_RETRY_WAIT);
   const double session_close  = main_timing_msec (MAIN_TIMING_SESSION_DESTROY);
 
   const double init_detail = main_timing_msec (MAIN_TIMING_BRIDGES_INIT)
@@ -2020,7 +2287,7 @@ static void main_timing_report (hashcat_ctx_t *hashcat_ctx, const bool enabled, 
                            + main_timing_msec (MAIN_TIMING_SALT_SORT)
                            + main_timing_msec (MAIN_TIMING_HASH_UNIQUE)
                            + main_timing_msec (MAIN_TIMING_POTFILE)
-                           + main_timing_msec (MAIN_TIMING_OUTCHECK)
+                           + main_timing_msec (MAIN_TIMING_OUTFILE_CHECK)
                            + main_timing_msec (MAIN_TIMING_CANDIDATE_SOURCE)
                            + main_timing_msec (MAIN_TIMING_BITMAP)
                            + main_timing_msec (MAIN_TIMING_BRIDGE_SALTS)
@@ -2028,35 +2295,26 @@ static void main_timing_report (hashcat_ctx_t *hashcat_ctx, const bool enabled, 
                            + main_timing_msec (MAIN_TIMING_SELFTEST)
                            + main_timing_msec (MAIN_TIMING_AUTOTUNE);
 
-  const double preparation = main_timing_other (before, command_setup + session_init);
-  const double cleanup     = main_timing_other (after, session_close);
+  const double preparation_total = main_timing_other (before, command_setup + session_init + retry_wait);
+  const double execution_cleanup = main_timing_other (after, session_close);
 
   event_log_info (hashcat_ctx, NULL);
-
-  if (failed == true)
-  {
-    event_log_info (hashcat_ctx, "Task Time Breakdown (THE SESSION FAILED, SO THESE TIMES ARE INCOMPLETE)");
-    event_log_info (hashcat_ctx, "=======================================================================");
-  }
-  else
-  {
-    event_log_info (hashcat_ctx, "Task Time Breakdown");
-    event_log_info (hashcat_ctx, "===================");
-  }
-
+  event_log_info (hashcat_ctx, "Task Time Breakdown");
+  event_log_info (hashcat_ctx, "===================");
+  event_log_info (hashcat_ctx, "Each percentage is part of the measured end-to-end run.");
   event_log_info (hashcat_ctx, NULL);
 
   main_timing_line (hashcat_ctx, "BEFORE ATTACK", before, total, 0);
-  main_timing_line (hashcat_ctx, "Program and options setup", command_setup, total, 2);
+  main_timing_line (hashcat_ctx, "Program/options setup", command_setup, total, 2);
   main_timing_line (hashcat_ctx, "Session initialization", session_init, total, 2);
-  main_timing_detail_line (hashcat_ctx, "Bridge and plugin initialization", MAIN_TIMING_BRIDGES_INIT, total, 4);
+  main_timing_detail_line (hashcat_ctx, "Bridge/plugin initialization", MAIN_TIMING_BRIDGES_INIT, total, 4);
   main_timing_detail_line (hashcat_ctx, "Backend runtime loading", MAIN_TIMING_BACKEND_RUNTIMES, total, 4);
-  main_timing_detail_line (hashcat_ctx, "Backend device setup", MAIN_TIMING_BACKEND_DEVICES, total, 4);
+  main_timing_detail_line (hashcat_ctx, "Backend device/GPU setup", MAIN_TIMING_BACKEND_DEVICES, total, 4);
   main_timing_line (hashcat_ctx, "Other session initialization", main_timing_other (session_init, init_detail), total, 4);
-  main_timing_line (hashcat_ctx, "Attack preparation", preparation, total, 2);
+  if (retry_wait > 0) main_timing_line (hashcat_ctx, "CUDA retry waiting", retry_wait, total, 2);
+  main_timing_line (hashcat_ctx, "Attack preparation", preparation_total, total, 2);
   main_timing_detail_line (hashcat_ctx, "Hash-mode autodetection", MAIN_TIMING_AUTODETECT, total, 4);
-  main_timing_detail_line (hashcat_ctx, "Hash-mode and module setup", MAIN_TIMING_HASHCONFIG, total, 4);
-
+  main_timing_detail_line (hashcat_ctx, "Hash-mode/module setup", MAIN_TIMING_HASHCONFIG, total, 4);
   if (main_timing_profile.entries[MAIN_TIMING_HASH_PARSE].calls > 0)
   {
     const double hash_parse = main_timing_msec (MAIN_TIMING_HASH_PARSE);
@@ -2066,65 +2324,61 @@ static void main_timing_report (hashcat_ctx_t *hashcat_ctx, const bool enabled, 
     main_timing_detail_line (hashcat_ctx, "Count hash input lines", MAIN_TIMING_HASH_COUNT, total, 6);
     main_timing_line (hashcat_ctx, "Other hash parsing", main_timing_other (hash_parse, hash_count), total, 6);
   }
-
   main_timing_detail_line (hashcat_ctx, "Sort hashes", MAIN_TIMING_HASH_SORT, total, 4);
   main_timing_detail_line (hashcat_ctx, "Sort salts", MAIN_TIMING_SALT_SORT, total, 4);
   main_timing_detail_line (hashcat_ctx, "Remove duplicate hashes", MAIN_TIMING_HASH_UNIQUE, total, 4);
   main_timing_detail_line (hashcat_ctx, "Check potfile", MAIN_TIMING_POTFILE, total, 4);
-  main_timing_detail_line (hashcat_ctx, "Check outfile check directory", MAIN_TIMING_OUTCHECK, total, 4);
-
+  main_timing_detail_line (hashcat_ctx, "Check outfile-check-dir", MAIN_TIMING_OUTFILE_CHECK, total, 4);
   if (main_timing_profile.entries[MAIN_TIMING_CANDIDATE_SOURCE].calls > 0)
   {
     const double candidate_source = main_timing_msec (MAIN_TIMING_CANDIDATE_SOURCE);
-    const double rules            = main_timing_msec (MAIN_TIMING_RULES);
+    const double rules = main_timing_msec (MAIN_TIMING_RULES);
 
-    main_timing_detail_line (hashcat_ctx, "Prepare wordlists, masks and rules", MAIN_TIMING_CANDIDATE_SOURCE, total, 4);
+    main_timing_detail_line (hashcat_ctx, "Prepare wordlists/masks/rules", MAIN_TIMING_CANDIDATE_SOURCE, total, 4);
     main_timing_detail_line (hashcat_ctx, "Load and validate rules", MAIN_TIMING_RULES, total, 6);
-    main_timing_line (hashcat_ctx, "Other candidate source setup", main_timing_other (candidate_source, rules), total, 6);
+    main_timing_line (hashcat_ctx, "Other candidate-source setup", main_timing_other (candidate_source, rules), total, 6);
   }
-
   main_timing_detail_line (hashcat_ctx, "Build hash lookup bitmaps", MAIN_TIMING_BITMAP, total, 4);
   main_timing_detail_line (hashcat_ctx, "Prepare bridge salts", MAIN_TIMING_BRIDGE_SALTS, total, 4);
-  main_timing_detail_line (hashcat_ctx, "Allocate attack and device session", MAIN_TIMING_BACKEND_SESSION, total, 4);
-
-  // The build is the whole of a cold start here and none of a warm one, so it is named rather than
-  // left inside the line above, where it reads as a permanent cost that it is not.
-
-  if (main_timing_profile.entries[MAIN_TIMING_KERNEL_BUILD].calls > 0)
-  {
-    const double backend_session = main_timing_msec (MAIN_TIMING_BACKEND_SESSION);
-    const double kernel_build    = main_timing_msec (MAIN_TIMING_KERNEL_BUILD);
-
-    main_timing_detail_line (hashcat_ctx, "Compile kernels, cached afterwards", MAIN_TIMING_KERNEL_BUILD, total, 6);
-    main_timing_line (hashcat_ctx, "Other device session setup", main_timing_other (backend_session, kernel_build), total, 6);
-  }
+  main_timing_detail_line (hashcat_ctx, "Allocate attack/GPU session", MAIN_TIMING_BACKEND_SESSION, total, 4);
+  main_timing_detail_line (hashcat_ctx, "Build/load kernels", MAIN_TIMING_KERNEL_BUILD, total, 6);
   main_timing_detail_line (hashcat_ctx, "Kernel self-test", MAIN_TIMING_SELFTEST, total, 4);
   main_timing_detail_line (hashcat_ctx, "Kernel autotune", MAIN_TIMING_AUTOTUNE, total, 4);
-  main_timing_line (hashcat_ctx, "Other attack preparation", main_timing_other (preparation, prep_detail), total, 4);
+  main_timing_line (hashcat_ctx, "Other attack preparation", main_timing_other (preparation_total, prep_detail), total, 4);
 
   if (main_timing_profile.attack_seen == true)
   {
     main_timing_line (hashcat_ctx, "ATTACK", attack, total, 0);
     main_timing_line (hashcat_ctx, "AFTER ATTACK", after, total, 0);
-    main_timing_line (hashcat_ctx, "Finish monitors, output and session", cleanup, total, 2);
+    main_timing_line (hashcat_ctx, "Finish monitors/output/GPU session", execution_cleanup, total, 2);
     main_timing_line (hashcat_ctx, "Destroy remaining session contexts", session_close, total, 2);
   }
-
-  event_log_info (hashcat_ctx, NULL);
-
-  main_timing_line (hashcat_ctx, (failed == true) ? "MEASURED TOTAL, SESSION FAILED" : "MEASURED TOTAL", total, total, 0);
-
-  // What the run cost in memory as well as in time. Peak rather than current, because the interesting
-  // number is the high water mark a machine had to have room for, and by here it has usually passed.
-
-  const u64 peak_rss = hc_peak_rss ();
-
-  if (peak_rss > 0)
+  else
   {
-    event_log_info (hashcat_ctx, "%-38s %10.0f MB", "PEAK MEMORY", (double) peak_rss / (1024 * 1024));
+    event_log_info (hashcat_ctx, "ATTACK                              not started (all hashes may already be resolved)");
   }
 
   event_log_info (hashcat_ctx, NULL);
+  main_timing_line (hashcat_ctx, "MEASURED TOTAL", total, total, 0);
+  event_log_info (hashcat_ctx, NULL);
+}
+
+static bool main_timing_report_enabled (const user_options_t *user_options)
+{
+  if (user_options->task_time_breakdown == false) return false;
+
+  if (user_options->quiet            == true) return false;
+  if (user_options->machine_readable == true) return false;
+  if (user_options->keyspace         == true) return false;
+  if (user_options->stdout_flag      == true) return false;
+  if (user_options->show             == true) return false;
+  if (user_options->left             == true) return false;
+  if (user_options->identify         == true) return false;
+  if (user_options->usage             > 0)    return false;
+  if (user_options->hash_info         > 0)    return false;
+  if (user_options->backend_info      > 0)    return false;
+
+  return true;
 }
 
 static void event (const u32 id, hashcat_ctx_t *hashcat_ctx, const void *buf, const size_t len)
@@ -2197,6 +2451,8 @@ static void event (const u32 id, hashcat_ctx_t *hashcat_ctx, const void *buf, co
     case EVENT_OUTERLOOP_FINISHED:        main_outerloop_finished        (hashcat_ctx, buf, len); break;
     case EVENT_OUTERLOOP_MAINSCREEN:      main_outerloop_mainscreen      (hashcat_ctx, buf, len); break;
     case EVENT_OUTERLOOP_STARTING:        main_outerloop_starting        (hashcat_ctx, buf, len); break;
+    case EVENT_OUTFILE_CHECK_PARSE_POST:  main_outcheck_preflight_post   (hashcat_ctx, buf, len); break;
+    case EVENT_OUTFILE_CHECK_PARSE_PRE:   main_outcheck_preflight_pre    (hashcat_ctx, buf, len); break;
     case EVENT_POTFILE_ALL_CRACKED:       main_potfile_all_cracked       (hashcat_ctx, buf, len); break;
     case EVENT_POTFILE_HASH_LEFT:         main_potfile_hash_left         (hashcat_ctx, buf, len); break;
     case EVENT_POTFILE_HASH_SHOW:         main_potfile_hash_show         (hashcat_ctx, buf, len); break;
@@ -2228,6 +2484,16 @@ static void sigterm_abort (MAYBE_UNUSED const int sig)
 
 int main (int argc, char **argv)
 {
+#if defined (_WIN)
+  if (main_argv_utf8_init (&argc, &argv) == -1)
+  {
+    fprintf (stderr, "Failed to convert the Windows command line to UTF-8.\n");
+
+    return -1;
+  }
+#endif
+
+  main_timing_reset ();
   // before any library is loaded, and on Windows only, so that a library found by name cannot come
   // out of whatever directory hashcat was started in
 
@@ -2251,6 +2517,9 @@ int main (int argc, char **argv)
 
     return -1;
   }
+
+  event_error_report_init (hashcat_ctx, VERSION_TAG, argc, argv);
+
   // install and shared folder need to be set to recognize "make install" use
 
   const char *install_folder = NULL;
@@ -2518,9 +2787,127 @@ int main (int argc, char **argv)
 
   // finish the hashcat session, this shuts down backend devices, hwmon, etc
 
-  main_timing_start (MAIN_TIMING_SESSION_DESTROY);
+  int active_argc = argc;
+  char **active_argv = argv;
+  char **pure_argv = NULL;
 
-  hashcat_session_destroy (hashcat_ctx);
+  bool pure_kernel_retry_done = false;
+
+  int cuda_retry = 0;
+
+  while (true)
+  {
+    if (cuda_retry > 0)
+    {
+      fprintf (stderr, "\nNOTICE: CUDA context startup failed. Partial resources were released; retrying in 5 seconds (%d/%d) ...\n\n", cuda_retry, CUDA_STARTUP_RETRY_MAX);
+
+      main_timing_start (MAIN_TIMING_RETRY_WAIT);
+
+      usleep (CUDA_STARTUP_RETRY_DELAY);
+
+      main_timing_stop (MAIN_TIMING_RETRY_WAIT);
+    }
+
+    main_timing_start (MAIN_TIMING_SESSION_INIT);
+
+    const int session_init_rc = hashcat_session_init (hashcat_ctx, install_folder, shared_folder, active_argc, active_argv, COMPTIME);
+
+    main_timing_stop (MAIN_TIMING_SESSION_INIT);
+
+    bool should_retry_pure_kernel = false;
+
+    if (session_init_rc == 0)
+    {
+      if (hashcat_ctx->restore_ctx->print_only == true)
+      {
+        rc_final = 0;
+      }
+      else if (user_options->usage > 0)
+      {
+        usage_big_print (hashcat_ctx);
+
+        rc_final = 0;
+      }
+      else if (user_options->hash_info > 0)
+      {
+        hash_info (hashcat_ctx);
+
+        rc_final = 0;
+      }
+      else if (user_options->backend_info > 0)
+      {
+        // if this is just backend_info, no need to execute some real cracking session
+
+        backend_info (hashcat_ctx);
+
+        rc_final = 0;
+      }
+      else
+      {
+        // now execute hashcat
+
+        backend_info_compact (hashcat_ctx);
+
+        user_options_info (hashcat_ctx);
+
+        main_timing_start (MAIN_TIMING_EXECUTE);
+
+        rc_final = hashcat_session_execute (hashcat_ctx);
+
+        main_timing_stop (MAIN_TIMING_EXECUTE);
+
+        should_retry_pure_kernel = (pure_kernel_retry_done == false)
+                                && (hashcat_ctx->status_ctx->optimized_kernel_parse_all_failed == true);
+      }
+    }
+
+    // finish the hashcat session, this shuts down backend devices, hwmon, etc
+
+    const bool should_retry_cuda = ((backend_ctx_t *) hashcat_ctx->backend_ctx)->cuda_startup_error;
+
+    const rc_final_t rc_error = status_get_rc_error (hashcat_ctx);
+    const bool refine_abort = (rc_final == RC_FINAL_ABORT) && (rc_error != RC_FINAL_ERROR_BRIDGE);
+
+    if (((rc_final == RC_FINAL_ERROR) || (refine_abort == true)) && (rc_error != RC_FINAL_OK)) rc_final = rc_error;
+    if (((rc_final == RC_FINAL_ERROR_AUTOTUNE) || (rc_final == RC_FINAL_ERROR_SELFTEST)) && (rc_error == RC_FINAL_ERROR_BRIDGE)) rc_final = RC_FINAL_ERROR_BRIDGE;
+
+    main_timing_start (MAIN_TIMING_SESSION_DESTROY);
+
+    hashcat_session_destroy (hashcat_ctx);
+
+    main_timing_stop (MAIN_TIMING_SESSION_DESTROY);
+
+    if (should_retry_pure_kernel == true)
+    {
+      pure_kernel_retry_done = true;
+
+      pure_argv = main_pure_kernel_argv (argc, argv, &active_argc);
+      active_argv = pure_argv;
+
+      fprintf (stderr, "\nNOTICE: 100%% of input hashes were rejected with -O; rebuilding the session with the pure kernel.\n\n");
+
+      if (main_user_options_reload (hashcat_ctx, active_argc, active_argv, true) == -1) break;
+
+      cuda_retry = 0;
+
+      continue;
+    }
+
+    if (should_retry_cuda == false) break;
+
+    if (cuda_retry == CUDA_STARTUP_RETRY_MAX)
+    {
+      fprintf (stderr, "\nNOTICE: CUDA startup still failed after %d retries; giving up with no partial-GPU run.\n\n", CUDA_STARTUP_RETRY_MAX);
+
+      break;
+    }
+
+    cuda_retry++;
+
+    if (main_user_options_reload (hashcat_ctx, active_argc, active_argv, pure_kernel_retry_done) == -1) break;
+  }
+
+  hcfree (pure_argv);
 
   main_timing_stop (MAIN_TIMING_SESSION_DESTROY);
 
@@ -2553,11 +2940,11 @@ int main (int argc, char **argv)
 
   // finished with hashcat, clean up
 
+  main_timing_report (hashcat_ctx, timing_report_enabled);
+
   const time_t proc_stop = time (NULL);
 
   goodbye_screen (hashcat_ctx, proc_start, proc_stop);
-
-  main_timing_report (hashcat_ctx, timing_report_enabled, rc_final);
 
   hashcat_destroy (hashcat_ctx);
 

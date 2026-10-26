@@ -82,31 +82,43 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
     hash_buf.hook_salt = hcmalloc (hashconfig->hook_salt_size);
   }
 
-  outfile_data_t *out_info = NULL;
+  outfile_data_t *out_info = outcheck_ctx->out_info;
 
-  char **out_files = NULL;
+  char **out_files = outcheck_ctx->out_files;
 
-  time_t folder_mtime = 0;
+  time_t folder_mtime = outcheck_ctx->folder_mtime;
 
-  int out_cnt = 0;
+  int out_cnt = outcheck_ctx->out_cnt;
+
+  // A preflight hands these positions to the runtime watcher. The watcher
+  // takes ownership and releases them when it exits.
+
+  outcheck_ctx->out_info     = NULL;
+  outcheck_ctx->out_files    = NULL;
+  outcheck_ctx->out_cnt      = 0;
+  outcheck_ctx->folder_mtime = 0;
+
+  // Refresh the directory listing when the live watcher starts. Existing
+  // files keep their saved seek positions, while a file created during the
+  // same filesystem timestamp tick as the preflight is still discovered.
+
+  if (preflight == false) folder_mtime = 0;
 
   u32 check_left = 1; // or outfile_check_timer if we want to check it after the --outfile-check-timer delay
 
-  // A preflight pass runs before the attack exists, so it waits for nothing, does not ask whether
-  // devices are running, and goes round exactly once. The body below leaves by continue in a dozen
-  // places, so one pass is enforced at the top rather than at the bottom where those would skip it.
-
+  bool preflight_event_started = false;
   bool first_pass = true;
 
-  while (status_ctx->shutdown_inner == false)
+  int rc = 0;
+
+  while ((preflight == true) || (status_ctx->shutdown_inner == false))
   {
-    if (once == true)
+    if (preflight == true)
     {
       if (first_pass == false) break;
-
       first_pass = false;
     }
-    else
+    if (preflight == false)
     {
       // the loop body below counts iterations as seconds, so the cadence stays one second. Only the
       // waiting is broken up, and shutdown_inner_set () cuts a slice short, so a shutdown is noticed
@@ -114,17 +126,25 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       // it on a flat sleep put most of a second into every run's shutdown, whether or not
       // --outfile-check-dir was ever used, because this thread runs by default.
 
-      for (u32 slice = 0; slice < 10; slice++)
+      for (int slept = 0; slept < 10; slept++)
       {
         if (status_ctx->shutdown_inner == true) break;
+        if (outfile_check_ignore_requested (hashcat_ctx) == true) break;
 
         shutdown_inner_sleep (hashcat_ctx, 100);
       }
 
       if (status_ctx->shutdown_inner == true) break;
+    }
 
-      if (status_ctx->devices_status != STATUS_RUNNING) continue;
+    if (outfile_check_ignore_requested (hashcat_ctx) == true) break;
 
+    if ((preflight == false)
+     && (status_ctx->devices_status != STATUS_RUNNING)
+     && (status_ctx->devices_status != STATUS_PAUSED)) continue;
+
+    if (preflight == false)
+    {
       check_left--;
 
       if (check_left != 0) continue;
@@ -132,11 +152,21 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       check_left = outfile_check_timer;
     }
 
-    if (hc_path_exist (root_directory) == false) continue;
+    if (hc_path_exist (root_directory) == false)
+    {
+      if (preflight == true) break;
+
+      continue;
+    }
 
     const bool is_dir = hc_path_is_directory (root_directory);
 
-    if (is_dir == false) continue;
+    if (is_dir == false)
+    {
+      if (preflight == true) break;
+
+      continue;
+    }
 
     struct stat outfile_check_stat;
 
@@ -147,7 +177,7 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       outfile_files_free (out_files);
       hcfree (out_info);
 
-      return -1;
+      break;
     }
 
     if (outfile_check_stat.st_mtime > folder_mtime)
@@ -204,13 +234,12 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       folder_mtime = outfile_check_stat.st_mtime;
     }
 
-    // Only the preflight pass is announced. It holds up the start of the attack for as long as it
-    // reads, and with a large directory that is a long pause with nothing on screen. The pass during
-    // the attack has the status screen, and an empty directory is not worth a line.
+    if ((preflight == true) && (out_cnt > 0))
+    {
+      EVENT (EVENT_OUTCHECK_PREFLIGHT_PRE);
 
-    const bool announce = ((once == true) && (out_cnt > 0));
-
-    if (announce == true) EVENT (EVENT_OUTCHECK_PREFLIGHT_PRE);
+      preflight_event_started = true;
+    }
 
     outcheck_cracked_t cracked_pass;
 
@@ -219,6 +248,8 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
     for (int j = 0; j < out_cnt; j++)
     {
+      if (outfile_check_ignore_requested (hashcat_ctx) == true) break;
+
       HCFILE fp;
 
       if (hc_fopen (&fp, out_info[j].file_name, "rb") == false) continue;
@@ -254,7 +285,25 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
       {
         size_t line_len = fgetl (&fp, line_buf, HCBUFSIZ_LARGE);
 
-        if (line_len == 0) continue;
+        // Synchronize a complete parsed line with the interactive ignore request. The request
+        // may wait for the line already in progress, but after it returns no later line can mark a
+        // hash as cracked. File I/O stays outside the lock so a slow read cannot delay the key.
+
+        hc_thread_mutex_lock (outcheck_ctx->mux_ignore);
+
+        if (outcheck_ctx->ignore == true)
+        {
+          hc_thread_mutex_unlock (outcheck_ctx->mux_ignore);
+
+          break;
+        }
+
+        if (line_len == 0)
+        {
+          hc_thread_mutex_unlock (outcheck_ctx->mux_ignore);
+
+          continue;
+        }
 
         // this fake separator is used to enable loading outfiles without password
 
@@ -347,6 +396,7 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
               hashes->digests_shown[idx] = 1;
 
               hashes->digests_done++;
+              outcheck_ctx->digests_done++;
 
               digests_file++;
 
@@ -369,6 +419,10 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
           if (status_ctx->shutdown_inner == true) break;
         }
+
+        hc_thread_mutex_unlock (outcheck_ctx->mux_ignore);
+
+        if (status_ctx->devices_status == STATUS_CRACKED) break;
       }
 
       hcfree (line_buf);
@@ -383,7 +437,9 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
       hc_fclose (&fp);
 
+      if (status_ctx->devices_status == STATUS_CRACKED) break;
       if (status_ctx->shutdown_inner == true) break;
+      if (outfile_check_ignore_requested (hashcat_ctx) == true) break;
     }
 
     if (announce == true) EVENT (EVENT_OUTCHECK_PREFLIGHT_POST);
@@ -401,11 +457,27 @@ static int outfile_remove (hashcat_ctx_t *hashcat_ctx, const bool once)
 
   hcfree (hash_buf.digest);
 
-  hcfree (out_info);
+  if (preflight == true)
+  {
+    outcheck_ctx->out_info     = out_info;
+    outcheck_ctx->out_files    = out_files;
+    outcheck_ctx->out_cnt      = out_cnt;
+    outcheck_ctx->folder_mtime = folder_mtime;
 
   outfile_files_free (out_files);
 
-  return 0;
+  return rc;
+}
+
+int outfile_check_preflight (hashcat_ctx_t *hashcat_ctx)
+{
+  const hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
+  const outcheck_ctx_t *outcheck_ctx = hashcat_ctx->outcheck_ctx;
+
+  if (hashconfig->outfile_check_disable == true) return 0;
+  if (outcheck_ctx->enabled == false) return 0;
+
+  return outfile_remove (hashcat_ctx, true);
 }
 
 HC_THREAD_FUNC thread_outfile_remove (void *p)
@@ -459,6 +531,13 @@ int outcheck_ctx_init (hashcat_ctx_t *hashcat_ctx)
   const user_options_t  *user_options  = hashcat_ctx->user_options;
 
   outcheck_ctx->enabled = false;
+  outcheck_ctx->ignore = false;
+  outcheck_ctx->digests_done = 0;
+  outcheck_ctx->root_directory = NULL;
+  outcheck_ctx->out_files = NULL;
+  outcheck_ctx->out_info = NULL;
+  outcheck_ctx->out_cnt = 0;
+  outcheck_ctx->folder_mtime = 0;
 
   if (user_options->backend_info   > 0)    return 0;
   if (user_options->hash_info      > 0)    return 0;
@@ -497,35 +576,46 @@ int outcheck_ctx_init (hashcat_ctx_t *hashcat_ctx)
 
 void outcheck_ctx_destroy (hashcat_ctx_t *hashcat_ctx)
 {
-  hashconfig_t   *hashconfig   = hashcat_ctx->hashconfig;
   outcheck_ctx_t *outcheck_ctx = hashcat_ctx->outcheck_ctx;
   user_options_t *user_options = hashcat_ctx->user_options;
 
-  if (outcheck_ctx->enabled == false)            return;
-  if (hashconfig->outfile_check_disable == true) return;
+  if (outcheck_ctx->enabled == false) return;
 
-  if (rmdir (outcheck_ctx->root_directory) == -1)
-  {
-    if (errno == ENOENT)
-    {
-      // good, we can ignore
-    }
-    else if (errno == ENOTEMPTY)
-    {
-      // good, we can ignore
-    }
-    else
-    {
-      event_log_error (hashcat_ctx, "%s: %s", outcheck_ctx->root_directory, strerror (errno));
-
-      //return -1;
-    }
-  }
-
+  // Only remove directories this process created itself. A user-supplied
+  // --outfile-check-dir is shared storage and must survive the run, even
+  // when it ends up empty.
   if (user_options->outfile_check_dir == NULL)
   {
+    if (rmdir (outcheck_ctx->root_directory) == -1)
+    {
+      if (errno == ENOENT)
+      {
+        // good, we can ignore
+      }
+      else if (errno == ENOTEMPTY)
+      {
+        // good, we can ignore
+      }
+      else
+      {
+        event_log_error (hashcat_ctx, "%s: %s", outcheck_ctx->root_directory, strerror (errno));
+
+        //return -1;
+      }
+    }
+
     hcfree (outcheck_ctx->root_directory);
   }
 
-  memset (outcheck_ctx, 0, sizeof (outcheck_ctx_t));
+  hcfree (outcheck_ctx->out_info);
+  hcfree (outcheck_ctx->out_files);
+
+  outcheck_ctx->enabled = false;
+  outcheck_ctx->ignore = false;
+  outcheck_ctx->digests_done = 0;
+  outcheck_ctx->root_directory = NULL;
+  outcheck_ctx->out_files = NULL;
+  outcheck_ctx->out_info = NULL;
+  outcheck_ctx->out_cnt = 0;
+  outcheck_ctx->folder_mtime = 0;
 }

@@ -12,25 +12,91 @@
 #include "emu_inc_rp_optimized.h"
 #include "mpsp.h"
 #include "backend.h"
+#include "memory.h"
 #include "shared.h"
+#include "system.h"
 #include "filehandling.h"
 #include "thread.h"
-#include "memory.h"
-#include "system.h"
+#include "outfile.h"
 #include "stdout.h"
 
-static void out_flush (out_t *out)
+typedef struct stdout_rule_pool stdout_rule_pool_t;
+
+typedef struct stdout_rule_worker
 {
-  if (out->len == 0) return;
+  hashcat_ctx_t *hashcat_ctx;
 
-  // a short write here means candidates were lost, and losing them silently is worse than the
-  // write failing, because the run still reports success
+  stdout_rule_pool_t *pool;
 
-  const size_t nwrite = hc_fwrite (out->buf, 1, (size_t) out->len, &out->fp);
+  const u32 *pw;
 
-  if (nwrite != (size_t) out->len) out->write_failed = true;
+  u32 pw_cnt;
+  u32 pw_len;
 
-  out->len = 0;
+  u64 rule_off;
+  u32 rule_cnt;
+
+  char  *out_buf;
+  size_t out_len;
+  size_t out_size;
+
+  bool error;
+
+  hc_thread_t           thread;
+  hc_thread_semaphore_t start;
+
+  bool live;
+
+} stdout_rule_worker_t;
+
+struct stdout_rule_pool
+{
+  stdout_rule_worker_t *workers;
+
+  u32 workers_cnt;
+
+  hc_thread_semaphore_t done;
+
+  bool stop;
+};
+
+static void out_check_control (hashcat_ctx_t *hashcat_ctx, out_t *out)
+{
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  if (status_ctx->run_thread_level1 == false)
+  {
+    out->abort = true;
+
+    return;
+  }
+
+  // Candidate generation happens on the host inside process_stdout(), so the
+  // backend pause checks cannot stop a large buffered batch by themselves.
+  // Checking at each output write keeps [p]ause responsive without a branch
+  // on every generated candidate.
+
+  if ((status_ctx->devices_status == STATUS_PAUSED)
+   && (status_ctx->run_thread_level1 == true))
+  {
+    outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+
+    // Let the monitor save the last fully committed batch while candidate
+    // generation is paused. The current partial batch is deliberately not
+    // part of that checkpoint and will be truncated away on restore.
+
+    hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
+
+    while ((status_ctx->devices_status == STATUS_PAUSED)
+        && (status_ctx->run_thread_level1 == true))
+    {
+      usleep (10000);
+    }
+
+    hc_thread_mutex_lock (outfile_ctx->mux_outfile);
+
+    if (status_ctx->run_thread_level1 == false) out->abort = true;
+  }
 }
 
 // Write one candidate and the line ending that closes it, and answer how many bytes that took.
@@ -87,8 +153,27 @@ static size_t stdout_append (char *dst, const u8 *pw_buf, const int pw_len, cons
   return len;
 }
 
-static void out_push (out_t *out, const u8 *pw_buf, const int pw_len)
+static void out_flush (hashcat_ctx_t *hashcat_ctx, out_t *out)
 {
+  if (out->len == 0) return;
+  if (out->error == true) return;
+
+  if (hc_fwrite (out->buf, 1, out->len, &out->fp) != (size_t) out->len)
+  {
+    out->error = true;
+
+    return;
+  }
+
+  out->len = 0;
+
+  out_check_control (hashcat_ctx, out);
+}
+
+static void out_push (hashcat_ctx_t *hashcat_ctx, out_t *out, const u8 *pw_buf, const int pw_len)
+{
+  if ((out->error == true) || (out->abort == true)) return;
+
   char *ptr = out->buf + out->len;
 
   out->len += (int) stdout_append (ptr, pw_buf, pw_len, out->always_ascii, out->autohex);
@@ -98,32 +183,13 @@ static void out_push (out_t *out, const u8 *pw_buf, const int pw_len)
 
   if (out->len >= (int) (STDOUT_BUFSIZ - STDOUT_CAND_MAX))
   {
-    out_flush (out);
+    out_flush (hashcat_ctx, out);
   }
 }
 
-// Applying rules under --stdout is pure host work. One core assembles candidates while the rest of
-// the machine sits idle, and because process_stdout () holds mux_outfile for the whole loop a second
-// device does not help either: it waits instead of working.
-//
-// The output is word major and rule minor, so numbering every (word, rule) combination in that order
-// gives an index space where a contiguous range is also contiguous in the output. Workers take one
-// range each and are drained in range order, which means the bytes come out in exactly the order the
-// serial loop produced them, whatever order the threads finish in.
-//
-// Work is done a round at a time so the buffers stay bounded. Each round is sized to a fixed byte
-// budget from the longest candidate the mode can produce, so each worker can be given a buffer that
-// its range cannot overrun and there is no growing to do while a rule is being applied.
-
-#define STDOUT_RULE_THREADS_MAX  64
-#define STDOUT_RULE_ROUND_BYTES  (128 * 1024 * 1024)
-#define STDOUT_RULE_PARALLEL_MIN 65536
-
-typedef struct stdout_rule_job
+static void out_push_raw (hashcat_ctx_t *hashcat_ctx, out_t *out, const char *buf, size_t len)
 {
-  const pw_idx_t      *pw_idx_base;
-  const u32           *pws_comp_blk;
-  u32                  off_blk;
+  out_flush (hashcat_ctx, out);
 
   u64                  pair_first;
   u64                  pair_cnt;
@@ -152,33 +218,82 @@ static HC_THREAD_FUNC stdout_rule_worker (void *p)
 
   for (u64 i = 0; i < job->pair_cnt; i++)
   {
-    const u64 pair = job->pair_first + i;
+    const size_t chunk = MIN (len, 256 * 1024);
 
-    const u64 word_idx = pair / job->il_cnt;
-    const u32 il_pos   = (u32) (pair % job->il_cnt);
-
-    const pw_idx_t *pw_idx = job->pw_idx_base + word_idx;
-
-    const u32 *pw = job->pws_comp_blk + (pw_idx->off - job->off_blk);
-
-    memset (plain_buf, 0, sizeof (plain_buf));
-
-    for (u32 k = 0; k < pw_idx->cnt; k++) plain_buf[k] = pw[k];
-
-    const u64 off = job->innerloop_pos + il_pos;
-
-    int plain_len;
-
-    if (job->optimized == true)
+    if (hc_fwrite (buf, 1, chunk, &out->fp) != chunk)
     {
-      plain_len = apply_rules_optimized (job->rules[off].cmds, &plain_buf[0], &plain_buf[4], pw_idx->len);
+      out->error = true;
+
+      break;
+    }
+
+    buf += chunk;
+    len -= chunk;
+
+    out_check_control (hashcat_ctx, out);
+  }
+}
+
+static bool stdout_rule_worker_reserve (stdout_rule_worker_t *worker, const size_t need)
+{
+  if (need <= worker->out_size) return true;
+
+  size_t new_size = (worker->out_size > 0) ? worker->out_size : (1024 * 1024);
+
+  while (new_size < need)
+  {
+    if (new_size > (SIZE_MAX / 2))
+    {
+      new_size = need;
+
+      break;
+    }
+
+    new_size *= 2;
+  }
+
+  char *new_buf = (char *) realloc (worker->out_buf, new_size);
+
+  if (new_buf == NULL) return false;
+
+  worker->out_buf  = new_buf;
+  worker->out_size = new_size;
+
+  return true;
+}
+
+static void stdout_rule_worker_generate (stdout_rule_worker_t *worker)
+{
+  hashconfig_t   *hashconfig   = worker->hashcat_ctx->hashconfig;
+  straight_ctx_t *straight_ctx = worker->hashcat_ctx->straight_ctx;
+
+  #define RULE_BUF_SZ (PW_MAX / sizeof (u32))
+
+  u32 plain_buf[RULE_BUF_SZ] = { 0 };
+
+  const u8 *plain_ptr = (const u8 *) plain_buf;
+
+  worker->out_len = 0;
+  worker->error   = false;
+
+  for (u32 rule_pos = 0; rule_pos < worker->rule_cnt; rule_pos++)
+  {
+    for (u32 i = 0; i < worker->pw_cnt; i++) plain_buf[i] = worker->pw[i];
+
+    const u64 off = worker->rule_off + rule_pos;
+
+    u32 plain_len;
+
+    if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
+    {
+      plain_len = apply_rules_optimized (straight_ctx->kernel_rules_buf[off].cmds, &plain_buf[0], &plain_buf[4], worker->pw_len);
     }
     else
     {
-      plain_len = apply_rules (job->rules[off].cmds, plain_buf, pw_idx->len);
+      plain_len = apply_rules (straight_ctx->kernel_rules_buf[off].cmds, plain_buf, worker->pw_len);
     }
 
-    if (plain_len > (int) job->pw_max) plain_len = (int) job->pw_max;
+    if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
 
     job->len += stdout_append (job->buf + job->len, plain_ptr, plain_len, job->always_ascii, job->autohex);
   }
@@ -186,7 +301,7 @@ static HC_THREAD_FUNC stdout_rule_worker (void *p)
   return 0;
 }
 
-int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_cnt)
+static bool stdout_rule_pool_init (stdout_rule_pool_t *pool, const u32 workers_cnt)
 {
   hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
   mask_ctx_t           *mask_ctx           = hashcat_ctx->mask_ctx;
@@ -195,13 +310,340 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
   user_options_t       *user_options       = hashcat_ctx->user_options;
   user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
 
-  // prevent wrong candidates in output when backend_ctx->backend_devices_active > 1
+  pool->workers = (stdout_rule_worker_t *) hccalloc (workers_cnt, sizeof (stdout_rule_worker_t));
+
+  if (pool->workers == NULL) return false;
+
+  pool->workers_cnt = workers_cnt;
+
+  hc_thread_sem_init (pool->done);
+
+  for (u32 worker_pos = 0; worker_pos < workers_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &pool->workers[worker_pos];
+
+    worker->pool = pool;
+
+    hc_thread_sem_init (worker->start);
+
+    #if defined (_WIN)
+    hc_thread_create (worker->thread, stdout_rule_worker_run, worker);
+
+    worker->live = (worker->thread != NULL);
+    #else
+    worker->live = (hc_thread_create (worker->thread, stdout_rule_worker_run, worker) == 0);
+    #endif
+  }
+
+  return true;
+}
+
+static void stdout_rule_pool_destroy (stdout_rule_pool_t *pool)
+{
+  pool->stop = true;
+
+  for (u32 worker_pos = 0; worker_pos < pool->workers_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &pool->workers[worker_pos];
+
+    if (worker->live == true) hc_thread_sem_post (worker->start);
+  }
+
+  for (u32 worker_pos = 0; worker_pos < pool->workers_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &pool->workers[worker_pos];
+
+    if (worker->live == true)
+    {
+      hc_thread_join (worker->thread);
+    }
+
+    hc_thread_sem_close (worker->start);
+
+    hcfree (worker->out_buf);
+  }
+
+  hc_thread_sem_close (pool->done);
+
+  hcfree (pool->workers);
+}
+
+static void stdout_rule_pool_run (stdout_rule_pool_t *pool, const u32 active_cnt)
+{
+  u32 live_cnt = 0;
+
+  for (u32 worker_pos = 0; worker_pos < active_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &pool->workers[worker_pos];
+
+    if (worker->live == true)
+    {
+      hc_thread_sem_post (worker->start);
+
+      live_cnt++;
+    }
+  }
+
+  for (u32 worker_pos = 0; worker_pos < active_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &pool->workers[worker_pos];
+
+    if (worker->live == false) stdout_rule_worker_generate (worker);
+  }
+
+  for (u32 worker_pos = 0; worker_pos < live_cnt; worker_pos++) hc_thread_sem_wait (pool->done);
+}
+
+static u32 stdout_rule_threads (const hashcat_ctx_t *hashcat_ctx, const u32 rule_cnt)
+{
+  const user_options_t *user_options = hashcat_ctx->user_options;
+
+  const int processor_count = hc_get_processor_count ();
+
+  int threads = 0;
+
+  const char *threads_env = getenv ("HASHCAT_STDOUT_THREADS");
+
+  if (threads_env != NULL) threads = atoi (threads_env);
+
+  if (threads <= 0)
+  {
+    if (user_options->workload_profile == 4)
+    {
+      // Rule application writes a variable-length output stream as well as
+      // doing branch-heavy CPU work. On large hosts it stops scaling before
+      // every logical processor is occupied; about five workers per sixteen
+      // processors was the best sustained setting on the 64-processor group
+      // used by the shooter host. Keep small hosts at their old -w 4 floor.
+
+      threads = MAX (8, (processor_count * 5) / 16);
+    }
+    else
+    {
+      threads = 1 << (user_options->workload_profile - 1);
+    }
+  }
+
+  threads = MIN (threads, processor_count);
+  threads = MIN (threads, 64);
+  threads = MIN (threads, (int) CEILDIV (rule_cnt, 4096));
+
+  return (threads > 1) ? (u32) threads : 1;
+}
+
+static int stdout_rules_parallel (hashcat_ctx_t *hashcat_ctx, out_t *out, const u32 *pw, const u32 pw_cnt, const u32 pw_len, const u64 rule_off, const u32 rule_cnt, stdout_rule_pool_t *pool)
+{
+  stdout_rule_worker_t *workers = pool->workers;
+
+  const u32 workers_cnt = pool->workers_cnt;
+
+  u64 off = rule_off;
+
+  const u32 rules_per_worker = rule_cnt / workers_cnt;
+  const u32 rules_remainder  = rule_cnt % workers_cnt;
+
+  for (u32 worker_pos = 0; worker_pos < workers_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &workers[worker_pos];
+
+    worker->hashcat_ctx = hashcat_ctx;
+    worker->pw          = pw;
+    worker->pw_cnt      = pw_cnt;
+    worker->pw_len      = pw_len;
+    worker->rule_off    = off;
+    worker->rule_cnt    = rules_per_worker + ((worker_pos < rules_remainder) ? 1 : 0);
+
+    off += worker->rule_cnt;
+
+  }
+
+  stdout_rule_pool_run (pool, workers_cnt);
+
+  for (u32 worker_pos = 0; worker_pos < workers_cnt; worker_pos++)
+  {
+    stdout_rule_worker_t *worker = &workers[worker_pos];
+
+    if (worker->error == true)
+    {
+      event_log_error (hashcat_ctx, "Insufficient memory while buffering parallel --stdout rule output.");
+
+      return -1;
+    }
+
+    out_push_raw (hashcat_ctx, out, worker->out_buf, worker->out_len);
+  }
+
+  return 0;
+}
+
+static int stdout_words_parallel (hashcat_ctx_t *hashcat_ctx, out_t *out, const u32 *pws_comp, const u32 off_blk, const pw_idx_t **pw_idx_io, const pw_idx_t *pw_idx_last, const u64 rule_off, const u32 rule_cnt, stdout_rule_pool_t *pool)
+{
+  stdout_rule_worker_t *workers = pool->workers;
+
+  const u32 workers_cnt = pool->workers_cnt;
+
+  const pw_idx_t *pw_idx = *pw_idx_io;
+
+  while ((pw_idx <= pw_idx_last) && (out->abort == false))
+  {
+    const u64 words_left = (u64) (pw_idx_last - pw_idx) + 1;
+
+    const u32 active_cnt = (u32) MIN (words_left, workers_cnt);
+
+    for (u32 worker_pos = 0; worker_pos < active_cnt; worker_pos++)
+    {
+      stdout_rule_worker_t *worker = &workers[worker_pos];
+
+      worker->hashcat_ctx = hashcat_ctx;
+      worker->pw          = pws_comp + (pw_idx[worker_pos].off - off_blk);
+      worker->pw_cnt      = pw_idx[worker_pos].cnt;
+      worker->pw_len      = pw_idx[worker_pos].len;
+      worker->rule_off    = rule_off;
+      worker->rule_cnt    = rule_cnt;
+
+    }
+
+    stdout_rule_pool_run (pool, active_cnt);
+
+    for (u32 worker_pos = 0; worker_pos < active_cnt; worker_pos++)
+    {
+      stdout_rule_worker_t *worker = &workers[worker_pos];
+
+      if (worker->error == true)
+      {
+        event_log_error (hashcat_ctx, "Insufficient memory while buffering parallel --stdout rule output.");
+
+        return -1;
+      }
+
+      out_push_raw (hashcat_ctx, out, worker->out_buf, worker->out_len);
+    }
+
+    pw_idx += active_cnt;
+  }
+
+  *pw_idx_io = pw_idx;
+
+  return 0;
+}
+
+static int stdout_lock_turn (hashcat_ctx_t *hashcat_ctx, const u64 words_off)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+  restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
+  status_ctx_t  *status_ctx  = hashcat_ctx->status_ctx;
+
+  while (true)
+  {
+    hc_thread_mutex_lock (outfile_ctx->mux_outfile);
+
+    if (restore_ctx->stdout_next_words == words_off) return 0;
+
+    if (restore_ctx->stdout_next_words > words_off)
+    {
+      hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
+
+      event_log_error (hashcat_ctx, "Internal --stdout ordering error at position %" PRIu64 ".", words_off);
+
+      return -1;
+    }
+
+    const bool keep_running = status_ctx->run_thread_level1;
+
+    hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
+
+    if (keep_running == false) return 1;
+
+    usleep (1000);
+  }
+}
+
+static int stdout_commit_locked (hashcat_ctx_t *hashcat_ctx, const u64 words_fin, const bool update_output_size)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+  restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
+
+  if ((outfile_ctx->filename != NULL) && (update_output_size == true))
+  {
+    struct stat st;
+
+    if (stat (outfile_ctx->filename, &st) == -1)
+    {
+      event_log_error (hashcat_ctx, "Failed to record the --stdout outfile position: %s", strerror (errno));
+
+      return -1;
+    }
+
+    restore_ctx->stdout_output_size       = (u64) st.st_size;
+    restore_ctx->stdout_output_size_valid = true;
+  }
+
+  restore_ctx->stdout_next_words      = words_fin;
+  restore_ctx->stdout_committed_words = words_fin;
+
+  return 0;
+}
+
+void stdout_restore_reset (hashcat_ctx_t *hashcat_ctx, const u64 words_off)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+  restore_ctx_t *restore_ctx = hashcat_ctx->restore_ctx;
 
   hc_thread_mutex_lock (outfile_ctx->mux_outfile);
 
+  restore_ctx->stdout_next_words      = words_off;
+  restore_ctx->stdout_committed_words = words_off;
+
+  hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
+}
+
+int stdout_restore_skip (hashcat_ctx_t *hashcat_ctx, const u64 words_off, const u64 words_fin)
+{
+  outfile_ctx_t *outfile_ctx = hashcat_ctx->outfile_ctx;
+
+  const int lock_rc = stdout_lock_turn (hashcat_ctx, words_off);
+
+  if (lock_rc != 0) return (lock_rc == 1) ? 0 : -1;
+
+  const int rc = stdout_commit_locked (hashcat_ctx, words_fin, false);
+
+  hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
+
+  return rc;
+}
+
+int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param, const u64 pws_cnt)
+{
+  combinator_ctx_t     *combinator_ctx     = hashcat_ctx->combinator_ctx;
+  hashconfig_t         *hashconfig         = hashcat_ctx->hashconfig;
+  mask_ctx_t           *mask_ctx           = hashcat_ctx->mask_ctx;
+  outfile_ctx_t         *outfile_ctx         = hashcat_ctx->outfile_ctx;
+  straight_ctx_t        *straight_ctx        = hashcat_ctx->straight_ctx;
+  user_options_extra_t *user_options_extra = hashcat_ctx->user_options_extra;
+  user_options_t       *user_options       = hashcat_ctx->user_options;
+
+  // Multiple devices reserve disjoint keyspace ranges concurrently. Commit
+  // their candidate batches in range order so the outfile is a true prefix of
+  // the attack and can be truncated to a saved restore boundary exactly.
+
+  const u64 words_off = device_param->words_off_launch;
+  const u64 words_fin = device_param->words_fin_launch;
+
+  // run_cracker() may call process_stdout() several times for one base-word
+  // batch, once per amplifier chunk. Keep the same batch at the head of the
+  // output queue until its final chunk has been written. A restore point can
+  // then describe the attack with the existing base-word position while its
+  // byte offset always points to the end of a complete batch.
+
+  const bool batch_complete = device_param->stdout_batch_complete;
+
+  const int lock_rc = stdout_lock_turn (hashcat_ctx, words_off);
+
+  if (lock_rc != 0) return (lock_rc == 1) ? 0 : -1;
+
   char *filename = outfile_ctx->filename;
 
-  out_t out;
+  out_t out = { 0 };
 
   out.write_failed = false;
 
@@ -214,21 +656,8 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
   if (filename)
   {
-    if (hc_fopen (&out.fp, filename, "ab") == false)
+    if (outfile_open_file (hashcat_ctx, &out.fp) == -1)
     {
-      event_log_error (hashcat_ctx, "%s: %s", filename, hc_fopen_strerror ());
-
-      hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
-
-      return -1;
-    }
-
-    if (hc_lockfile (&out.fp) == -1)
-    {
-      hc_fclose (&out.fp);
-
-      event_log_error (hashcat_ctx, "%s: %s", filename, strerror (errno));
-
       hc_thread_mutex_unlock (outfile_ctx->mux_outfile);
 
       return -1;
@@ -247,7 +676,9 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
     fp->mode     = NULL;
   }
 
-  out.len = 0;
+  out.len   = 0;
+  out.error = false;
+  out.abort = false;
 
   #define BUF_SZ (PW_MAX / sizeof(u32))
 
@@ -289,7 +720,7 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
     for (u64 gidvid = 0; gidvid < pws_cnt; gidvid++)
     {
-      for (u32 il_pos = 0; il_pos < il_cnt; il_pos++)
+      for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
       {
         const u128 l_off = l_base + gidvid;
         const u64  r_off = device_param->kernel_params_mp_r_buf64[3] + il_pos;
@@ -313,7 +744,7 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
         plain_len = mask_ctx->css_cnt;
 
-        out_push (&out, plain_ptr, plain_len);
+        out_push (hashcat_ctx, &out, plain_ptr, plain_len);
       }
     }
   }
@@ -323,9 +754,9 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
   else if ((user_options_extra->attack_kern == ATTACK_KERN_COMBI) && (user_options_extra->base_source == BASE_SOURCE_MASK))
   {
-    for (u64 gidvid = 0; gidvid < pws_cnt; gidvid++)
+    for (u64 gidvid = 0; (gidvid < pws_cnt) && (out.abort == false); gidvid++)
     {
-      for (u32 il_pos = 0; il_pos < il_cnt; il_pos++)
+      for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
       {
         const u128 off = u128_join (device_param->kernel_params_mp_buf64[9], device_param->kernel_params_mp_buf64[3]) + gidvid;
 
@@ -350,22 +781,24 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
         if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
 
-        out_push (&out, plain_ptr, plain_len);
+        out_push (hashcat_ctx, &out, plain_ptr, plain_len);
       }
     }
   }
   else
   {
-    // modes below require transferring pw index/buffer data from device to host
+    // Most modes below require transferring pw index/buffer data from device
+    // to host. Straight --stdout still owns the compressed host batch and can
+    // consume it in place.
 
-    const u64 blk_cnt_max = device_param->size_pws_idx / (sizeof (pw_idx_t));
+    const u64 blk_cnt_max = device_param->size_pws_idx / sizeof (pw_idx_t);
 
     pw_idx_t *const pws_idx_blk  = device_param->pws_idx;
     u32      *const pws_comp_blk = device_param->pws_comp;
 
     u64 gidvid_blk = 0; // gidvid of first password in current block
 
-    while (gidvid_blk < pws_cnt)
+    while ((gidvid_blk < pws_cnt) && (out.abort == false))
     {
       u64 remain  = pws_cnt - gidvid_blk;
       u64 blk_cnt = MIN (remain, blk_cnt_max);
@@ -386,59 +819,36 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
       const pw_idx_t *pw_idx      = device_param->pws_idx;
       const pw_idx_t *pw_idx_last = pw_idx + (blk_cnt - 1);
 
-      if ((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) || (user_options_extra->attack_kern == ATTACK_KERN_PCFG))
+      if ((user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT) || (user_options_extra->attack_kern == ATTACK_KERN_PCFG) || (user_options_extra->whole_candidate_rules == true))
       {
-        bool done_parallel = false;
+        const bool parallel_rules = (user_options_extra->attack_kern == ATTACK_KERN_STRAIGHT)
+                                 && (user_options->attack_mode == ATTACK_MODE_STRAIGHT);
 
-        const u64 word_cnt = (u64) (pw_idx_last - pw_idx) + 1;
-        const u64 pair_cnt = word_cnt * il_cnt;
+        const u32 workers_cnt = (parallel_rules == true) ? stdout_rule_threads (hashcat_ctx, il_cnt) : 1;
 
-        u32 threads = hc_get_processor_count ();
-
-        if (threads > STDOUT_RULE_THREADS_MAX) threads = STDOUT_RULE_THREADS_MAX;
-
-        if (pair_cnt < STDOUT_RULE_PARALLEL_MIN) threads = 1;
-        if ((u64) threads > pair_cnt)            threads = (u32) pair_cnt;
-
-        if (threads > 1)
+        if (workers_cnt > 1)
         {
-          const size_t cand_max = ((size_t) hashconfig->pw_max * 2) + 8;
+          stdout_rule_pool_t pool;
 
-          u64 pairs_per_round = STDOUT_RULE_ROUND_BYTES / cand_max;
-
-          if (pairs_per_round < threads)  pairs_per_round = threads;
-
-          // a short run must not reserve the whole budget for work it does not have
-
-          if (pairs_per_round > pair_cnt)  pairs_per_round = pair_cnt;
-
-          const u64    per_worker_max = CEILDIV (pairs_per_round, threads);
-          const size_t worker_buf_sz  = (size_t) per_worker_max * cand_max;
-
-          stdout_rule_job_t *jobs = (stdout_rule_job_t *) hcmalloc (threads * sizeof (stdout_rule_job_t));
-          hc_thread_t       *tids = (hc_thread_t *)       hcmalloc (threads * sizeof (hc_thread_t));
-
-          char *pool = (char *) hcmalloc ((size_t) threads * worker_buf_sz);
-
-          if ((jobs != NULL) && (tids != NULL) && (pool != NULL))
+          if (stdout_rule_pool_init (&pool, workers_cnt) == false)
           {
-            // anything already buffered goes out first, or the workers' bytes would overtake it
+            rc = -1;
+          }
+          else
+          {
+            const u64 words_in_block = (u64) (pw_idx_last - pw_idx) + 1;
 
-            out_flush (&out);
-
-            for (u64 base = 0; base < pair_cnt; base += pairs_per_round)
+            if (words_in_block >= workers_cnt)
             {
-              const u64 round_cnt = MIN (pairs_per_round, pair_cnt - base);
-              const u64 round_end = base + round_cnt;
-              const u64 per       = CEILDIV (round_cnt, threads);
-
-              u32 live = 0;
-
-              for (u32 t = 0; t < threads; t++)
+              rc = stdout_words_parallel (hashcat_ctx, &out, pws_comp_blk, off_blk, &pw_idx, pw_idx_last, device_param->innerloop_pos, il_cnt, &pool);
+            }
+            else
+            {
+              while ((pw_idx <= pw_idx_last) && (out.abort == false))
               {
-                const u64 first = base + ((u64) t * per);
+                const u32 *pw = pws_comp_blk + (pw_idx->off - off_blk);
 
-                if (first >= round_end) break;
+                rc = stdout_rules_parallel (hashcat_ctx, &out, pw, pw_idx->cnt, pw_idx->len, device_param->innerloop_pos, il_cnt, &pool);
 
                 jobs[t].pw_idx_base   = pw_idx;
                 jobs[t].pws_comp_blk  = pws_comp_blk;
@@ -455,78 +865,82 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
                 jobs[t].buf           = pool + ((size_t) t * worker_buf_sz);
                 jobs[t].len           = 0;
 
-                live++;
-              }
-
-              // A thread that could not be created must not leave its range unwritten. The drain below
-              // cannot tell an empty range from a missing one, and a run that quietly emits fewer
-              // candidates than it was asked for is the outcome out_flush () above exists to prevent.
-              // So a refused thread has its range run here instead, and only the threads that started
-              // are joined.
-
-              u32 started = 0;
-
-              for (u32 t = 0; t < live; t++)
-              {
-                if (hc_thread_create_ok (tids[started], stdout_rule_worker, &jobs[t]) == true)
-                {
-                  started++;
-                }
-                else
-                {
-                  stdout_rule_worker (&jobs[t]);
-                }
-              }
-
-              hc_thread_wait ((int) started, tids);
-
-              // drained in range order, so the bytes land in the order the serial loop would produce
-
-              for (u32 t = 0; t < live; t++)
-              {
-                if (jobs[t].len == 0) continue;
-
-                const size_t nwrite = hc_fwrite (jobs[t].buf, 1, jobs[t].len, &out.fp);
-
-                if (nwrite != jobs[t].len) out.write_failed = true;
+                pw_idx++;
               }
             }
-
-            done_parallel = true;
           }
 
-          hcfree (pool);
-          hcfree (tids);
-          hcfree (jobs);
+          if (pool.workers != NULL) stdout_rule_pool_destroy (&pool);
         }
+        else
+        {
+          while ((pw_idx <= pw_idx_last) && (out.abort == false))
+          {
+            u32 *pw = pws_comp_blk + (pw_idx->off - off_blk);
 
-        while ((done_parallel == false) && (pw_idx <= pw_idx_last))
+            for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
+            {
+              const u64 off = device_param->innerloop_pos + il_pos;
+
+              for (u32 i = 0; i < pw_idx->cnt; i++)
+              {
+                plain_buf[i] = pw[i];
+              }
+
+              if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
+              {
+                plain_len = apply_rules_optimized (straight_ctx->kernel_rules_buf[off].cmds, &plain_buf[0], &plain_buf[4], pw_idx->len);
+              }
+              else
+              {
+                plain_len = apply_rules (straight_ctx->kernel_rules_buf[off].cmds, plain_buf, pw_idx->len);
+              }
+
+              if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
+
+              out_push (hashcat_ctx, &out, plain_ptr, plain_len);
+
+              memset (plain_ptr, 0, PW_MAX);
+            }
+
+            pw_idx++;
+          }
+        }
+      }
+      else if (user_options->attack_mode == ATTACK_MODE_COMBI)
+      {
+        while ((pw_idx <= pw_idx_last) && (out.abort == false))
         {
           u32 *pw = pws_comp_blk + (pw_idx->off - off_blk);
 
-          for (u32 il_pos = 0; il_pos < il_cnt; il_pos++)
+          for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
           {
-            const u64 off = device_param->innerloop_pos + il_pos;
-
             for (u32 i = 0; i < pw_idx->cnt; i++)
             {
               plain_buf[i] = pw[i];
             }
 
-            if (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL)
+            plain_len = pw_idx->len;
+
+            char *comb_buf = (char *) device_param->combs_buf[il_pos].i;
+            u32   comb_len =          device_param->combs_buf[il_pos].pw_len;
+
+            if (combinator_ctx->combs_mode == COMBINATOR_MODE_BASE_LEFT)
             {
-              plain_len = apply_rules_optimized (straight_ctx->kernel_rules_buf[off].cmds, &plain_buf[0], &plain_buf[4], pw_idx->len);
+              memcpy (plain_ptr + plain_len, comb_buf, comb_len);
             }
             else
             {
-              plain_len = apply_rules (straight_ctx->kernel_rules_buf[off].cmds, plain_buf, pw_idx->len);
+              memmove (plain_ptr + comb_len, plain_ptr, plain_len);
+
+              memcpy (plain_ptr, comb_buf, comb_len);
             }
+
+            plain_len += comb_len;
 
             if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
 
-            out_push (&out, plain_ptr, plain_len);
-
-            memset (plain_ptr, 0, PW_MAX);
+            out_push (hashcat_ctx, &out, plain_ptr, plain_len);
           }
 
           pw_idx++;
@@ -536,11 +950,11 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
       {
         char mask_buf[256];
 
-        while (pw_idx <= pw_idx_last)
+        while ((pw_idx <= pw_idx_last) && (out.abort == false))
         {
           const u8 *pw = (const u8 *) (pws_comp_blk + (pw_idx->off - off_blk));
 
-          for (u32 il_pos = 0; il_pos < il_cnt; il_pos++)
+          for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
           {
             // Assembled by the same code the outfile uses, so the two cannot drift apart.
 
@@ -559,17 +973,88 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
 
             if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
 
-            out_push (&out, plain_ptr, plain_len);
+            out_push (hashcat_ctx, &out, plain_ptr, plain_len);
           }
 
           pw_idx++;
         }
       }
+      else if (user_options->attack_mode == ATTACK_MODE_HYBRID1)
+      {
+        while ((pw_idx <= pw_idx_last) && (out.abort == false))
+        {
+          u32 *pw = pws_comp_blk + (pw_idx->off - off_blk);
+
+          for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
+          {
+            for (u32 i = 0; i < pw_idx->cnt; i++)
+            {
+              plain_buf[i] = pw[i];
+            }
+
+            plain_len = pw_idx->len;
+
+            u64 off = device_param->kernel_params_mp_buf64[3] + il_pos;
+
+            u32 start = 0;
+            u32 stop  = device_param->kernel_params_mp_buf32[4];
+
+            sp_exec (off, (char *) plain_ptr + plain_len, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, start, start + stop);
+
+            plain_len += start + stop;
+
+            out_push (hashcat_ctx, &out, plain_ptr, plain_len);
+          }
+
+          pw_idx++;
+        }
+      }
+      else if ((user_options->attack_mode == ATTACK_MODE_HYBRID2) && (hashconfig->opti_type & OPTI_TYPE_OPTIMIZED_KERNEL))
+      {
+        while ((pw_idx <= pw_idx_last) && (out.abort == false))
+        {
+          char *pw = (char *) (pws_comp_blk + (pw_idx->off - off_blk));
+
+          for (u32 il_pos = 0; (il_pos < il_cnt) && (out.abort == false); il_pos++)
+          {
+            u64 off = device_param->kernel_params_mp_buf64[3] + il_pos;
+
+            u32 start = 0;
+            u32 stop  = device_param->kernel_params_mp_buf32[4];
+
+            sp_exec (off, (char *) plain_ptr, mask_ctx->root_css_buf, mask_ctx->markov_css_buf, start, start + stop);
+
+            plain_len = stop;
+
+            memcpy (plain_ptr + plain_len, pw, pw_idx->len);
+
+            plain_len += pw_idx->len;
+
+            if (plain_len > hashconfig->pw_max) plain_len = hashconfig->pw_max;
+
+            out_push (hashcat_ctx, &out, plain_ptr, plain_len);
+          }
+
+          pw_idx++;
+        }
+      }
+
+      if (rc == -1) break;
+
       gidvid_blk += blk_cnt; // prepare for next block
     }
   }
 
-  out_flush (&out);
+  out_flush (hashcat_ctx, &out);
+
+  hc_fflush (&out.fp);
+
+  if (out.error == true)
+  {
+    event_log_error (hashcat_ctx, "Failed to write generated candidates: %s", strerror (errno));
+
+    rc = -1;
+  }
 
   // Under --stdin-timeout-flush one batch can be all there is for a while, so what it printed goes
   // to the reader now rather than when the stdio buffer fills or the session ends
@@ -588,6 +1073,11 @@ int process_stdout (hashcat_ctx_t *hashcat_ctx, hc_device_param_t *device_param,
     hc_unlockfile_warn (hashcat_ctx, &out.fp, filename, &outfile_ctx->lock_warned);
 
     hc_fclose (&out.fp);
+  }
+
+  if ((rc == 0) && (out.abort == false) && (batch_complete == true))
+  {
+    if (stdout_commit_locked (hashcat_ctx, words_fin, filename != NULL) == -1) rc = -1;
   }
 
   hc_thread_mutex_unlock (outfile_ctx->mux_outfile);

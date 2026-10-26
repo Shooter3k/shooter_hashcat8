@@ -4,6 +4,7 @@
  */
 
 #include "common.h"
+#include <inttypes.h>
 #include "types.h"
 #include "event.h"
 #include "timer.h"
@@ -849,6 +850,47 @@ int ResumeThreads (hashcat_ctx_t *hashcat_ctx)
   return 0;
 }
 
+int SuspendRuntime (hashcat_ctx_t *hashcat_ctx)
+{
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  hc_timer_set (&status_ctx->timer_runtime_paused);
+
+  status_ctx->runtime_status = STATUS_PAUSED;
+
+  return 0;
+}
+
+int ResumeRuntime (hashcat_ctx_t *hashcat_ctx)
+{
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+
+  const double msec_runtime_paused = hc_timer_get (status_ctx->timer_runtime_paused);
+
+  status_ctx->msec_runtime_paused += msec_runtime_paused;
+
+  status_ctx->runtime_status = STATUS_RUNNING;
+
+  return 0;
+}
+
+int LowerRuntime (hashcat_ctx_t *hashcat_ctx)
+{
+  status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
+  user_options_t *user_options = hashcat_ctx->user_options;
+
+  if (user_options->runtime == 0) return -1;
+  if (status_ctx->runtime_lower_percent >= 100) return -1;
+
+  status_ctx->runtime_lower_percent++;
+
+  status_ctx->msec_runtime_lowered = (double) user_options->runtime
+                                   * 10.0
+                                   * status_ctx->runtime_lower_percent;
+
+  return (int) status_ctx->runtime_lower_percent;
+}
+
 int stop_at_checkpoint (hashcat_ctx_t *hashcat_ctx)
 {
   status_ctx_t *status_ctx = hashcat_ctx->status_ctx;
@@ -865,6 +907,8 @@ int stop_at_checkpoint (hashcat_ctx_t *hashcat_ctx)
   }
 
   // Enable or Disable
+
+  if ((status_ctx->devices_status != STATUS_RUNNING) && (status_ctx->devices_status != STATUS_PAUSED)) return -1;
 
   if (status_ctx->checkpoint_shutdown == false)
   {

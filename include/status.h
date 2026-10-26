@@ -29,11 +29,16 @@ char       *status_get_session                        (const hashcat_ctx_t *hash
 const char *status_get_status_string                  (const hashcat_ctx_t *hashcat_ctx);
 int         status_get_status_number                  (const hashcat_ctx_t *hashcat_ctx);
 int         status_get_guess_mode                     (const hashcat_ctx_t *hashcat_ctx);
+char       *status_get_rules_file                     (const hashcat_ctx_t *hashcat_ctx);
 char       *status_get_guess_base                     (const hashcat_ctx_t *hashcat_ctx);
 int         status_get_guess_base_offset              (const hashcat_ctx_t *hashcat_ctx);
 int         status_get_guess_base_count               (const hashcat_ctx_t *hashcat_ctx);
 double      status_get_guess_base_percent             (const hashcat_ctx_t *hashcat_ctx);
 char       *status_get_guess_mod                      (const hashcat_ctx_t *hashcat_ctx);
+char       *status_get_guess_mod2                     (const hashcat_ctx_t *hashcat_ctx);
+char       *status_get_guess_mod3                     (const hashcat_ctx_t *hashcat_ctx);
+char       *status_get_guess_mod4                     (const hashcat_ctx_t *hashcat_ctx);
+char       *status_get_guess_mod5                     (const hashcat_ctx_t *hashcat_ctx);
 char       *status_get_guess_mod_q                    (const hashcat_ctx_t *hashcat_ctx);
 int         status_get_guess_mod_offset               (const hashcat_ctx_t *hashcat_ctx);
 int         status_get_guess_mod_count                (const hashcat_ctx_t *hashcat_ctx);
