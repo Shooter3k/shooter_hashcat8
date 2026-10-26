@@ -1,6 +1,7 @@
 """Compile CPU-only probes for the standard Shooter/upstream compatibility boundaries."""
 
 from pathlib import Path
+import ctypes
 import os
 import re
 import json
@@ -33,6 +34,48 @@ def extract(source, name):
 
 @unittest.skipUnless(CC, "gcc must be on PATH")
 class StandardCompatibilityTests(unittest.TestCase):
+    def test_phpbb_second_stage_kernel_bits(self):
+        source = (ROOT / "src" / "modules" / "phpbb3_bcrypt_shared.h").read_text()
+        self.assertNotIn("OPTS_TYPE_INIT2", source)
+        self.assertNotIn("OPTS_TYPE_LOOP2", source)
+        self.assertRegex(source, r"module_ctx->module_kern_bits\s*=\s*module_kern_bits;")
+        callback = re.search(r"^u64\s+module_kern_bits.*$", source, re.M)[0]
+        self.compile_run(PRELUDE + callback + """
+int main(void) {
+  assert(module_kern_bits(NULL, NULL, NULL) == (KERN_BIT_INIT2 | KERN_BIT_LOOP2));
+  return 0;
+}
+""")
+
+    def test_rust_plugin_version_readers(self):
+        compiler = shutil.which("rustc")
+        if not compiler:
+            self.skipTest("rustc must be on PATH")
+        unit = ROOT / "obj" / "standard-rust-version.rs"
+        binary = unit.with_suffix(".exe" if os.name == "nt" else "")
+        try:
+            for crate in ("bridges/dynamic_hash", "bridges/generic_hash", "feeds/random"):
+                directory = ROOT / "Rust" / crate
+                source = (directory / "build.rs").read_text()
+                program = ""
+                for name in ("read_hashcat_version", "pack_version"):
+                    start = source.index(f"fn {name}(")
+                    program += source[start:source.index("\n}", start) + 2] + "\n"
+                program += """
+fn main() {
+    let version = read_hashcat_version();
+    assert_eq!(version, "8.0.0-shooter");
+    assert_eq!(pack_version(&version), 8u64 << 48);
+}
+"""
+                unit.write_text(program)
+                subprocess.run([compiler, "--edition=2024", str(unit), "-o", str(binary)],
+                               cwd=ROOT, check=True, capture_output=True)
+                subprocess.run([str(binary)], cwd=directory, check=True, capture_output=True)
+        finally:
+            unit.unlink(missing_ok=True)
+            binary.unlink(missing_ok=True)
+
     def test_native_version_reports_integrated_source_baseline(self):
         binary = ROOT / "hashcat.exe"
         if not binary.exists():
@@ -503,6 +546,9 @@ int main(void) {
         ):
             sources = list((ROOT / "src" / directory).glob(f"{prefix}_*.c"))
             binaries = [ROOT / directory / f"{source.stem}.dll" for source in sources]
+            if directory == "feeds":
+                binaries += [ROOT / "feeds" / f"rust_{manifest.parent.name}.dll"
+                             for manifest in (ROOT / "Rust" / "feeds").glob("*/Cargo.toml")]
             if not all(path.exists() for path in binaries):
                 self.skipTest("build all native bridges and feeds first")
             for path in binaries:
@@ -513,6 +559,14 @@ int main(void) {
                     for symbol in ("global_term", "global_keyspace", "thread_init",
                                    "thread_term", "thread_next", "thread_seek"):
                         self.assertTrue(getattr(library, symbol), f"{path.name}: {symbol}")
+        for manifest in (ROOT / "Rust" / "bridges").glob("*/Cargo.toml"):
+            path = ROOT / "bridges" / "subs" / f"{manifest.parent.name}.dll"
+            if not path.exists():
+                self.skipTest("build all native Rust bridge libraries first")
+            library = ctypes.WinDLL(str(path))
+            for symbol in ("get_info", "global_init", "global_term", "thread_init",
+                           "thread_term", "kernel_loop", "new_context", "drop_context"):
+                self.assertTrue(getattr(library, symbol), f"{path.name}: {symbol}")
 
 
 if __name__ == "__main__":

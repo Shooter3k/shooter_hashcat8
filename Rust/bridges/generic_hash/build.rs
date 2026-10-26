@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-changed=../../../src/Makefile");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
         let version = read_hashcat_version();
         let mut res = winresource::WindowsResource::new();
@@ -58,6 +59,14 @@ fn read_hashcat_version() -> String {
         Ok(makefile) => makefile,
         Err(_) => return "0.0.0".to_string(),
     };
+    // Shooter's production version contains Make variables; use its literal baseline for DLL metadata.
+    if let Some(version) = makefile.lines().find_map(|line| {
+        line.strip_prefix("SHOOTER_BASE_VERSION")?
+            .split_once(":=")
+            .map(|(_, value)| value.trim().trim_start_matches('v').to_string())
+    }) {
+        return version;
+    }
     for line in makefile.lines() {
         if line.starts_with("PRODUCTION_VERSION") {
             if let Some(v) = line.split(":=").nth(1) {
