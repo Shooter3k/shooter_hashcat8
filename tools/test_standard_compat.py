@@ -34,6 +34,41 @@ def extract(source, name):
 
 @unittest.skipUnless(CC, "gcc must be on PATH")
 class StandardCompatibilityTests(unittest.TestCase):
+    def test_candidate_status_selects_every_active_device_in_order(self):
+        source = (ROOT / "src" / "terminal.c").read_text()
+        constant = re.search(r"^#define CANDIDATES_DEVICES_MAX .+$", source, re.M)[0]
+        self.assertIn("status_sample_devices (hashcat_status, shown, &shown_cnt, CANDIDATES_DEVICES_MAX);", source)
+        program = PRELUDE + """
+static u32 get_random_num(u32 min, u32 max) {
+  (void)min; return max;
+}
+""" + constant + "\n" + extract(source, "status_sample_devices") + """
+int main(void) {
+  hashcat_status_t status = {0};
+  int shown[CANDIDATES_DEVICES_MAX], count = -1;
+  assert(CANDIDATES_DEVICES_MAX == DEVICES_MAX);
+  assert(status_sample_devices(&status, shown, &count, CANDIDATES_DEVICES_MAX) == 0);
+  assert(count == 0);
+  status.device_info_cnt = 12;
+  for (int i = 0; i < 12; i++) status.device_info_buf[i].guess_candidates_dev = "a -> z";
+  assert(status_sample_devices(&status, shown, &count, CANDIDATES_DEVICES_MAX) == 12);
+  assert(count == 12);
+  for (int i = 0; i < count; i++) assert(shown[i] == i);
+  status.device_info_buf[1].idle_dev = true;
+  status.device_info_buf[3].skipped_dev = true;
+  status.device_info_buf[5].skipped_warning_dev = true;
+  status.device_info_buf[7].guess_candidates_dev = NULL;
+  assert(status_sample_devices(&status, shown, &count, CANDIDATES_DEVICES_MAX) == 8);
+  assert(count == 8);
+  const int expected[] = {0, 2, 4, 6, 8, 9, 10, 11};
+  for (int i = 0; i < count; i++) assert(shown[i] == expected[i]);
+  assert(status_sample_devices(&status, shown, &count, 0) == 8);
+  assert(count == 0);
+  return 0;
+}
+"""
+        self.compile_run(program)
+
     def test_phpbb_second_stage_kernel_bits(self):
         source = (ROOT / "src" / "modules" / "phpbb3_bcrypt_shared.h").read_text()
         self.assertNotIn("OPTS_TYPE_INIT2", source)

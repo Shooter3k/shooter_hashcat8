@@ -85,10 +85,7 @@ static int status_sample_devices (const hashcat_status_t *hashcat_status, int *s
   return active_cnt;
 }
 
-// How many device windows to show for Candidates. A window is a pair of candidates and either can
-// be long, so one row is all that fits.
-
-#define CANDIDATES_DEVICES_MAX 1
+#define CANDIDATES_DEVICES_MAX DEVICES_MAX
 
 // How many devices fit on one Restore.Sub line, worst case an amplifier near 1 million and an
 // iteration near 10 million on a two digit device id.
@@ -5245,21 +5242,7 @@ void status_display (hashcat_ctx_t *hashcat_ctx)
     event_log_info (hashcat_ctx, "Candidate.Engine.: Host Generator + PCIe");
   }
 
-  // One line per device again, and the devices are working one contiguous keyspace between them, so
-  // the interesting thing is where the run as a whole has reached: the first word the lowest device
-  // is on, through to the last word the highest device is on. Each device's own string is already a
-  // range, so the two halves come from the two ends.
-  //
-  // A device that is not producing a range says so instead, [Generating] or [Copying] and the like,
-  // and one of those cannot supply a half. Where that leaves nothing to join, the first device's
-  // string is printed as it is.
-
-  // One row per device again. These cannot be folded into a span the way the progress rows can: the
-  // devices do not take the keyspace in device id order, so the lowest numbered device is often not
-  // the one furthest behind, and joining the first device's start to the last device's end produces
-  // a range that runs backwards. One device's window is shown instead, drawn again on every status,
-  // so watching a few updates covers them all. Which device it is stays in the label, so the row
-  // still says whose window this is.
+  // Keep each active device's candidate range separate; device ids are not keyspace order.
 
   {
     int shown[CANDIDATES_DEVICES_MAX];
