@@ -2035,7 +2035,7 @@ static void write_kernel_binary_warn (hashcat_ctx_t *hashcat_ctx, const char *fi
   warned = true;
 
   event_log_warning (hashcat_ctx, "Cannot write the kernel cache file %s: %s", file, reason);
-  event_log_warning (hashcat_ctx, "Kernels are built again on every start until the cache directory is writable. See --cache-path.");
+  event_log_warning (hashcat_ctx, "This kernel was built successfully, but its cache could not be saved. A later cache miss may require rebuilding. See --cache-path.");
   event_log_warning (hashcat_ctx, NULL);
 }
 
@@ -2104,13 +2104,26 @@ static bool write_kernel_binary (hashcat_ctx_t *hashcat_ctx, const char *kernel_
       return true;
     }
 
-    // rename () refuses an existing target on Windows, where POSIX replaces it silently. The gap
-    // this opens only makes a reader miss the cache and build for itself, which is safe.
-
     #if defined (_WIN)
-    remove (kernel_file);
-    #endif
+    // Cache keys are immutable: the first complete publisher wins.
+    if (MoveFileExA (tmp_file, kernel_file, 0) == 0)
+    {
+      const DWORD error = GetLastError ();
 
+      if ((error != ERROR_ALREADY_EXISTS) && (error != ERROR_FILE_EXISTS))
+      {
+        char reason[96];
+
+        snprintf (reason, sizeof (reason), "Windows error %lu while publishing the kernel cache", (unsigned long) error);
+
+        write_kernel_binary_warn (hashcat_ctx, kernel_file, reason);
+      }
+
+      remove (tmp_file);
+
+      return true;
+    }
+    #else
     if (rename (tmp_file, kernel_file) != 0)
     {
       write_kernel_binary_warn (hashcat_ctx, kernel_file, strerror (errno));
@@ -2119,6 +2132,7 @@ static bool write_kernel_binary (hashcat_ctx_t *hashcat_ctx, const char *kernel_
 
       return true;
     }
+    #endif
   }
 
   return true;
